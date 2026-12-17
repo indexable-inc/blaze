@@ -1706,34 +1706,36 @@ fn bin_op_str(op: IrBinOp) -> &'static str {
 }
 
 #[test]
-fn signed_literals_never_require_an_out_of_range_positive_token_or_decrement() {
+fn signed_literals_never_require_an_out_of_range_positive_token_or_decrement() -> fmt::Result {
     for (lang, min, neg) in [
         (ShaderLang::Msl, "(-2147483647 - 1)", "(- -2)"),
         (ShaderLang::Wgsl, "(-2147483647i - 1i)", "(- -2i)"),
     ] {
         let mut out = StackWriter::<64>::new();
-        lang.write_expr(&mut out, None, &IrExpr::LitI32(i32::MIN)).unwrap();
+        lang.write_expr(&mut out, None, &IrExpr::LitI32(i32::MIN))?;
         assert_eq!(out.as_str(), min);
         out.clear();
-        lang.write_expr(&mut out, None, &IrExpr::Unary(IrUnaryOp::Neg, &IrExpr::LitI32(-2))).unwrap();
+        lang.write_expr(&mut out, None, &IrExpr::Unary(IrUnaryOp::Neg, &IrExpr::LitI32(-2)))?;
         assert_eq!(out.as_str(), neg);
         out.clear();
-        lang.write_expr(&mut out, None, &IrExpr::Unary(IrUnaryOp::Neg, &IrExpr::LitF32(-0.5))).unwrap();
+        lang.write_expr(&mut out, None, &IrExpr::Unary(IrUnaryOp::Neg, &IrExpr::LitF32(-0.5)))?;
         assert_eq!(out.as_str(), "(- -0.5)");
     }
+    Ok(())
 }
 
 #[test]
-fn nonfinite_literals_preserve_sign_and_nan_payload() {
+fn nonfinite_literals_preserve_sign_and_nan_payload() -> fmt::Result {
     for bits in [0x7f80_0000u32, 0xff80_0000, 0xffc0_1234] {
         let expr = IrExpr::LitF32(f32::from_bits(bits));
         let mut out = StackWriter::<64>::new();
-        write_msl_expr(&mut out, None, &expr).unwrap();
+        write_msl_expr(&mut out, None, &expr)?;
         assert_eq!(out.as_str(), format!("as_type<float>({bits}u)"));
         out.clear();
-        write_wgsl_expr(&mut out, &expr).unwrap();
+        write_wgsl_expr(&mut out, &expr)?;
         assert_eq!(out.as_str(), format!("bitcast<f32>({bits}u)"));
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1855,7 +1857,7 @@ mod resource_tests {
     }
 
     #[test]
-    fn metal_length_requires_a_storage_parameter_and_sizes_table() {
+    fn metal_length_requires_a_storage_parameter_and_sizes_table() -> fmt::Result {
         let mut out = StackWriter::<128>::new();
         let no_sizes = EntryDesc { sizes: None, ..DESC };
         let len = IrExpr::BufferLen("buf");
@@ -1863,8 +1865,9 @@ mod resource_tests {
         assert!(write_msl_expr(&mut out, Some(&no_sizes), &len).is_err());
         assert!(write_msl_expr(&mut out, Some(&DESC), &IrExpr::BufferLen("other")).is_err());
         assert!(out.is_empty());
-        write_msl_expr(&mut out, Some(&DESC), &len).unwrap();
+        write_msl_expr(&mut out, Some(&DESC), &len)?;
         assert_eq!(out.as_str(), "(_gpu_sizes[0] / 48u)");
+        Ok(())
     }
 
     #[test]

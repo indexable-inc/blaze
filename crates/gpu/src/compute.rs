@@ -521,14 +521,15 @@ fn full_grid_larger_than_usize_cannot_report_zero_required() {
 }
 
 #[test]
-fn proven_tail_beyond_u32_cannot_overwrite_the_first_item() {
+fn proven_tail_beyond_u32_cannot_overwrite_the_first_item() -> Result<(), LaunchError> {
     let grid = Grid::new(uvec3(65536, 65536, 2), uvec3(1, 1, 1));
-    let proof = check_launch_covered(grid, 1, 1).unwrap();
+    let proof = check_launch_covered(grid, 1, 1)?;
     let pos = uvec3(0, 0, 1);
     let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
     let mut output = [7u32];
     assert!(!Out::from_slice(&mut output).try_write_proven(&t, &proof, 42));
     assert_eq!(output, [7]);
+    Ok(())
 }
 
 #[test]

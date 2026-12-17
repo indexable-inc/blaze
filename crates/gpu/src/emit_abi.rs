@@ -444,7 +444,7 @@ mod tests {
     use crate::emit::StackWriter;
 
     #[test]
-    fn emit_unified_compute_msl_and_wgsl_single_root_pointer() {
+    fn emit_unified_compute_msl_and_wgsl_single_root_pointer() -> fmt::Result {
         const FIELDS: [RootField; 4] = [
             RootField { name: "src", ty: RootFieldTy::GpuPtrF32Const },
             RootField { name: "dst", ty: RootFieldTy::GpuPtrF32Mut },
@@ -468,7 +468,7 @@ mod tests {
             assert!(out.as_str().is_empty());
         }
         let mut msl = StackWriter::<4096>::new();
-        emit_unified_msl(&desc, &mut msl).unwrap();
+        emit_unified_msl(&desc, &mut msl)?;
         let msl_src = msl.as_str();
 
         assert!(msl_src.contains("#include <metal_stdlib>"));
@@ -482,11 +482,11 @@ mod tests {
         let expected_key = PipelineKey::for_compute(desc.shader_hash());
         assert_eq!(desc.pipeline_key(), expected_key);
         let mut key_hdr = StackWriter::<64>::new();
-        write!(&mut key_hdr, "// PipelineKey: 0x{:016x} (compute)", expected_key.raw()).unwrap();
+        write!(&mut key_hdr, "// PipelineKey: 0x{:016x} (compute)", expected_key.raw())?;
         assert!(msl_src.contains(key_hdr.as_str()));
 
         let mut wgsl = StackWriter::<4096>::new();
-        emit_unified_wgsl(&desc, &mut wgsl).unwrap();
+        emit_unified_wgsl(&desc, &mut wgsl)?;
         let wgsl_src = wgsl.as_str();
 
         assert!(wgsl_src.contains("struct SaxpyRoot"));
@@ -497,10 +497,11 @@ mod tests {
         assert!(wgsl_src.contains("@compute @workgroup_size(64, 1, 1)"));
         assert!(wgsl_src.contains("fn saxpy("));
         assert!(wgsl_src.contains(key_hdr.as_str()));
+        Ok(())
     }
 
     #[test]
-    fn emit_programmable_vertex_fetch_has_no_input_assembly() {
+    fn emit_programmable_vertex_fetch_has_no_input_assembly() -> fmt::Result {
         const FIELDS: [RootField; 3] = [
             RootField { name: "vertices", ty: RootFieldTy::GpuPtrF32Const },
             RootField { name: "indices", ty: RootFieldTy::GpuPtrU32Const },
@@ -517,7 +518,7 @@ mod tests {
         };
 
         let mut msl = StackWriter::<4096>::new();
-        emit_unified_msl(&desc, &mut msl).unwrap();
+        emit_unified_msl(&desc, &mut msl)?;
         let msl_src = msl.as_str();
 
         assert!(msl_src.contains("struct alignas(16) MeshRoot"));
@@ -533,11 +534,11 @@ mod tests {
         let expected_key = PipelineKey::for_raster(desc.shader_hash(), &raster);
         assert_eq!(desc.pipeline_key(), expected_key);
         let mut key_hdr = StackWriter::<64>::new();
-        write!(&mut key_hdr, "// PipelineKey: 0x{:016x} (raster:vertex)", expected_key.raw()).unwrap();
+        write!(&mut key_hdr, "// PipelineKey: 0x{:016x} (raster:vertex)", expected_key.raw())?;
         assert!(msl_src.contains(key_hdr.as_str()));
 
         let mut wgsl = StackWriter::<4096>::new();
-        emit_unified_wgsl(&desc, &mut wgsl).unwrap();
+        emit_unified_wgsl(&desc, &mut wgsl)?;
         let wgsl_src = wgsl.as_str();
 
         assert!(wgsl_src.contains("@group(0) @binding(0) var<storage, read> root: MeshRoot;"));
@@ -545,10 +546,11 @@ mod tests {
         assert!(wgsl_src.contains("@builtin(vertex_index) vid: u32"));
         assert!(wgsl_src.contains("root.vertices"));
         assert!(wgsl_src.contains(key_hdr.as_str()));
+        Ok(())
     }
 
     #[test]
-    fn emit_bindless_fragment_uses_32bit_tex_id_and_inline_sampler() {
+    fn emit_bindless_fragment_uses_32bit_tex_id_and_inline_sampler() -> fmt::Result {
         const FIELDS: [RootField; 2] = [
             RootField { name: "tex_base", ty: RootFieldTy::TexId },
             RootField { name: "tint", ty: RootFieldTy::Vec4 },
@@ -565,8 +567,8 @@ mod tests {
 
         let mut msl_a = StackWriter::<4096>::new();
         let mut msl_b = StackWriter::<4096>::new();
-        emit_unified_msl(&desc, &mut msl_a).unwrap();
-        emit_unified_msl(&desc, &mut msl_b).unwrap();
+        emit_unified_msl(&desc, &mut msl_a)?;
+        emit_unified_msl(&desc, &mut msl_b)?;
         assert_eq!(msl_a.as_str(), msl_b.as_str());
 
         let msl_src = msl_a.as_str();
@@ -581,7 +583,7 @@ mod tests {
         let expected_key = PipelineKey::for_raster(desc.shader_hash(), &raster);
         assert_eq!(desc.pipeline_key(), expected_key);
         let mut key_hdr = StackWriter::<64>::new();
-        write!(&mut key_hdr, "// PipelineKey: 0x{:016x} (raster:fragment)", expected_key.raw()).unwrap();
+        write!(&mut key_hdr, "// PipelineKey: 0x{:016x} (raster:fragment)", expected_key.raw())?;
         assert!(msl_src.contains(key_hdr.as_str()));
 
         // Changing ThinRasterDesc (e.g. MSAA sample count) updates the PipelineKey deterministically.
@@ -589,11 +591,12 @@ mod tests {
         assert_ne!(msaa_desc.pipeline_key(), expected_key);
 
         let mut wgsl = StackWriter::<4096>::new();
-        emit_unified_wgsl(&desc, &mut wgsl).unwrap();
+        emit_unified_wgsl(&desc, &mut wgsl)?;
         let wgsl_src = wgsl.as_str();
         assert!(wgsl_src.contains("@group(0) @binding(0) var<storage, read> root: MaterialRoot;"));
         assert!(wgsl_src.contains("@fragment"));
         assert!(wgsl_src.contains("tex_heap[root.tex_base + offset]"));
         assert!(wgsl_src.contains(key_hdr.as_str()));
+        Ok(())
     }
 }

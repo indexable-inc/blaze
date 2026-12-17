@@ -411,7 +411,7 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
 
 #[cfg(test)]
 #[test]
-fn schedule_reserves_each_swizzled_operand_in_every_stage() {
+fn schedule_reserves_each_swizzled_operand_in_every_stage() -> Result<(), RewriteError> {
     // Two 32-element tiles each occupy a separate 64-element swizzle block.
     let schedule = Schedule {
         tile_m: 16,
@@ -428,12 +428,10 @@ fn schedule_reserves_each_swizzled_operand_in_every_stage() {
     };
     let mut target = TargetModel::APPLE_M4;
     target.shared_mem_bytes = 1024;
-    let verified = verify_schedule(schedule, &target).expect("exact fit");
-    assert_eq!(verified.shared_bytes_used(), 1024);
-    let nest = LoopNest::matmul_canonical(16, 16, 2).unwrap();
+    assert_eq!(verify_schedule(schedule, &target).map(|s| s.shared_bytes_used()), Ok(1024));
+    let nest = LoopNest::matmul_canonical(16, 16, 2)?;
     let config = LateConfig::from_schedule(Schedule { consumer_warpgroups: 3, ..schedule });
-    let kernel = bind_config(&nest, config, &target).unwrap();
-    assert_eq!(kernel.workgroup_size(), [128, 3, 1]);
+    assert_eq!(bind_config(&nest, config, &target).map(|k| k.workgroup_size()), Ok([128, 3, 1]));
     target.shared_mem_bytes -= 1;
     assert_eq!(
         verify_schedule(schedule, &target),
@@ -450,6 +448,7 @@ fn schedule_reserves_each_swizzled_operand_in_every_stage() {
         verify_schedule(huge, &target),
         Err(ScheduleError::SharedMemExceeded { required: 1u64 << 36, available: 1023 })
     );
+    Ok(())
 }
 
 // ===========================================================================
@@ -541,20 +540,21 @@ impl StagedBuf {
 }
 
 #[test]
-fn staged_capacity_includes_alignment_and_preceding_buffers() {
+fn staged_capacity_includes_alignment_and_preceding_buffers() -> Result<(), RewriteError> {
     let mut target = TargetModel::CPU_NEON_SME;
     target.shared_mem_bytes = 7;
     target.tensor_mem_bytes = 7;
     let layout = CuteLayout::row_major(1, 1);
     for space in [SpaceKind::Shared, SpaceKind::TensorMem] {
         let mut nest = LoopNest::new();
-        nest.stage_mem("byte", space, layout, 1, 1, &target).unwrap();
+        nest.stage_mem("byte", space, layout, 1, 1, &target)?;
         assert_eq!(
             nest.stage_mem("word", space, layout, 4, 1, &target),
             Err(RewriteError::SharedMemExceeded { required: 8, available: 7 })
         );
         assert_eq!(nest.num_buffers, 1);
     }
+    Ok(())
 }
 
 /// Dense cursor addressing one loop level inside a [`LoopNest`].

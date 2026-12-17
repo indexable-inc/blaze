@@ -41,6 +41,16 @@
         "crates/blaze-ecs-explorer/src/ui/graph.rs",
         "crates/blaze-ecs-explorer/src/ui/mod.rs"
       ]
+    },
+    {
+      "lane": "H496",
+      "severity": "P1",
+      "summary": "Removed 181 expect calls from explorer and graph tests.",
+      "mechanism": "Explorer fixtures and graph setup report failures through test results and assertions.",
+      "files": [
+        "crates/blaze-ecs-explorer/src/tests.rs",
+        "crates/blaze-ecs-explorer/src/ui/graph.rs"
+      ]
     }
   ],
   "open": [
@@ -78,6 +88,7 @@
     "H298 static review. Query results sort by entity slot. Reflection maps, graph buffers and UI output showed no hash-order leak. No mismatch found with public ECS APIs or listed Stage-0 trap. No compilation or tests ran.",
     "H321 after H298 (#4152). Wildcard arms match strings, string pairs or HTTP status codes. Fallible capacity requests use existing data lengths. No remaining listed panic constructs at runtime, narrowing casts, unordered hash iteration, partial comparison unwraps or listed Stage-0 traps found in production Rust. Static review only. No compilation or tests ran.",
     "H375 static review. Handled failed graph record writes and search allocations, removed redundant lint allowances and kept the owned query result vector required by Value::List. No compilation or tests ran.",
-    "H419 static review. crates/harness/harness-native-flecs/src/world.rs WorldRef::handle_explorer_http<'b>(self, raw_http: &[u8], alloc: Alloc<'b>) -> Result<blaze_own::Vec<u8, Alloc<'b>>, blaze_own::AllocFailure> calls handle_http_request<'a>(&mut World<'a>, &[u8]) -> Result<CapVec<u8>, AllocFailure> using alloc: Alloc<'a>. The API is preserved. Value::List and map keys require blaze-data owned buffers. Map::try_insert is crate-private, and blaze-json::to_string_in and blaze-tab::write_pretty report encoding errors but lack fallible allocation APIs. No builds or tests ran."
+    "H419 static review. crates/harness/harness-native-flecs/src/world.rs WorldRef::handle_explorer_http<'b>(self, raw_http: &[u8], alloc: Alloc<'b>) -> Result<blaze_own::Vec<u8, Alloc<'b>>, blaze_own::AllocFailure> calls handle_http_request<'a>(&mut World<'a>, &[u8]) -> Result<CapVec<u8>, AllocFailure> using alloc: Alloc<'a>. The API is preserved. Value::List and map keys require blaze-data owned buffers. Map::try_insert is crate-private, and blaze-json::to_string_in and blaze-tab::write_pretty report encoding errors but lack fallible allocation APIs. No builds or tests ran.",
+    "H496 static review. All affected calls were in test code. Production APIs are unchanged. No builds or tests ran."
   ]
 }

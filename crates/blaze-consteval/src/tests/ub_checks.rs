@@ -77,7 +77,7 @@ fn an_unknown_intrinsic_is_named_in_every_root() {
 }
 
 #[test]
-fn copied_constants_cannot_publish_writable_temporaries() {
+fn copied_constants_cannot_publish_writable_temporaries() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     let cell = w.strukt("UnsafeCell", &[("value", "u8")]);
     w.unsafe_cell_is(cell);
@@ -87,7 +87,8 @@ fn copied_constants_cannot_publish_writable_temporaries() {
     w.konst("EMPTY", "&mut ()", "&mut ()");
     w.build();
     for name in ["CELL", "MUTABLE"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::WriteToImmutable);
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::WriteToImmutable), "{name}");
     }
-    w.eval("EMPTY").expect("zero-sized borrow");
+    w.eval("EMPTY")?;
+    Ok(())
 }

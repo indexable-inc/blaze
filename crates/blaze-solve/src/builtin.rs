@@ -2167,7 +2167,7 @@ mod tests {
     use crate::testing::run::{PRELUDE, Report, run_text};
 
     #[test]
-    fn builtin_witnesses() {
+    fn builtin_witnesses() -> crate::testing::parse::Parsed<()> {
         let cases = r#"
 trait Base<T>
 trait Left: Base<u8> + Send
@@ -2193,85 +2193,99 @@ case numeric_projection = builtin.rs::metadata_ty
 goal <?i0 as DiscriminantKind>::Discriminant == u8 => yes
 goal <?f0 as Pointee>::Metadata == () => yes
 "#;
-        let prelude = parse_file(PRELUDE).expect("prelude parses");
+        let prelude = parse_file(PRELUDE)?;
         let mut report = Report::default();
-        run_text("builtin_witnesses", &prelude, cases, &|_| true, &mut report).expect("cases parse");
+        run_text("builtin_witnesses", &prelude, cases, &|_| true, &mut report)?;
         assert_eq!(report.cases, 4);
         assert!(report.failures.is_empty(), "{:#?}", report.failures);
+        Ok(())
     }
 
     #[test]
-    fn object_queries_inherit_only_an_entire_lifetime_prefix() {
+    fn object_queries_inherit_only_an_entire_lifetime_prefix() -> Result<(), Stop> {
         use crate::assembly::Goal;
         use crate::eval::{Answer, Solver};
         use crate::term::TypingMode;
         use crate::testing::world::{World, def_of};
 
-        let file = parse_file(PRELUDE).expect("prelude");
+        let file = match parse_file(PRELUDE) {
+            Ok(value) => value,
+            Err(error) => panic!("{error}"),
+        };
         let alloc = blaze_own::testing::heap().alloc();
         let mut decls = Vec::with_capacity_in(file.decls.len(), alloc);
         decls.extend(file.decls.iter().map(|(line, decl)| (*line, decl)));
-        let world = World::build(&decls).expect("prelude world");
+        let world = match World::build(&decls) {
+            Ok(value) => value,
+            Err(error) => panic!("{error}"),
+        };
         let mut tys = crate::testing::tys::TestTys::new();
         let mut solver = Solver::new_in(alloc);
         let mut reads = Vec::new_in(alloc);
-        let env = solver.env(&mut tys, &world, &[], &mut reads).expect("env");
+        let env = solver.env(&mut tys, &world, &[], &mut reads)?;
         let trait_ = def_of("trait", "Iterator");
         let item = def_of("assoc", "Iterator::Item");
-        let first = tys.mk(TyKind::ReParam(0)).expect("first");
-        let second = tys.mk(TyKind::ReParam(1)).expect("second");
-        let outer = tys.mk(TyKind::ReStatic).expect("outer");
-        let term = tys.mk(TyKind::Char).expect("item type");
-        let slots = tys.mk_list(&[first, second]).expect("lifetimes");
-        let reversed = tys.mk_list(&[second, first]).expect("reversed");
-        let extra = tys.mk_list(&[first, second, outer]).expect("extra lifetime");
-        let principal = tys.mk(TyKind::ExTrait(trait_, slots)).expect("principal");
+        let first = tys.mk(TyKind::ReParam(0))?;
+        let second = tys.mk(TyKind::ReParam(1))?;
+        let outer = tys.mk(TyKind::ReStatic)?;
+        let term = tys.mk(TyKind::Char)?;
+        let slots = tys.mk_list(&[first, second])?;
+        let reversed = tys.mk_list(&[second, first])?;
+        let extra = tys.mk_list(&[first, second, outer])?;
+        let principal = tys.mk(TyKind::ExTrait(trait_, slots))?;
         for (bindings, expected) in [(slots, Answer::Yes), (reversed, Answer::No), (extra, Answer::No)] {
-            let projection = tys.mk(TyKind::ExProj(item, bindings, term)).expect("projection");
-            let bounds = tys.mk_list(&[principal, projection]).expect("bounds");
-            let obj = tys.mk(TyKind::Dynamic(bounds, outer)).expect("object");
-            let implicit = tys.mk_list(&[obj]).expect("implicit");
-            let explicit = tys.mk_list(&[obj, first, second]).expect("explicit");
-            let partial = tys.mk_list(&[obj, second]).expect("partial");
-            let wrong = tys.mk_list(&[obj, second, first]).expect("wrong");
+            let projection = tys.mk(TyKind::ExProj(item, bindings, term))?;
+            let bounds = tys.mk_list(&[principal, projection])?;
+            let obj = tys.mk(TyKind::Dynamic(bounds, outer))?;
+            let implicit = tys.mk_list(&[obj])?;
+            let explicit = tys.mk_list(&[obj, first, second])?;
+            let partial = tys.mk_list(&[obj, second])?;
+            let wrong = tys.mk_list(&[obj, second, first])?;
             for (args, answer) in [(implicit, expected), (explicit, expected), (partial, Answer::No), (wrong, Answer::No)] {
                 let pred = Pred::Trait { trait_, args, polarity: Polarity::Positive };
                 let goal = Goal { env, pred, bound: 0 };
-                assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads).expect("trait"), answer);
+                assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads)?, answer);
             }
             for args in [implicit, explicit] {
-                let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, item, args)).expect("alias");
+                let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, item, args))?;
                 let goal = Goal { env, pred: Pred::Projection { alias, term }, bound: 0 };
-                assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads).expect("projection"), expected);
+                assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads)?, expected);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn unary_builtins_reject_extra_arguments_and_non_type_self() {
+    fn unary_builtins_reject_extra_arguments_and_non_type_self() -> Result<(), Stop> {
         use crate::assembly::Goal;
         use crate::eval::Solver;
         use crate::term::TypingMode;
         use crate::testing::world::{World, def_of};
 
-        let file = parse_file(PRELUDE).expect("prelude parses");
+        let file = match parse_file(PRELUDE) {
+            Ok(value) => value,
+            Err(error) => panic!("{error}"),
+        };
         let decls: alloc::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
-        let world = World::build(&decls).expect("prelude world");
+        let world = match World::build(&decls) {
+            Ok(value) => value,
+            Err(error) => panic!("{error}"),
+        };
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = crate::testing::tys::TestTys::new();
-        let unit = tys.mk(TyKind::Tuple(List::EMPTY)).expect("unit");
-        let region = tys.mk(TyKind::ReStatic).expect("region");
-        let extra = tys.mk_list(&[unit, unit]).expect("extra arg");
-        let invalid = tys.mk_list(&[region]).expect("region self");
-        let placeholder = tys.mk(TyKind::Placeholder(1, crate::term::CONST_SLOT)).expect("const placeholder");
-        let const_self = tys.mk_list(&[placeholder]).expect("const self");
+        let unit = tys.mk(TyKind::Tuple(List::EMPTY))?;
+        let region = tys.mk(TyKind::ReStatic)?;
+        let extra = tys.mk_list(&[unit, unit])?;
+        let invalid = tys.mk_list(&[region])?;
+        let placeholder = tys.mk(TyKind::Placeholder(1, crate::term::CONST_SLOT))?;
+        let const_self = tys.mk_list(&[placeholder])?;
         for (name, args) in [
             ("Tuple", extra), ("Sized", extra), ("Copy", extra),
             ("PointeeSized", invalid), ("PointeeSized", const_self),
         ] {
             let mut solver = Solver::new_in(alloc);
             let mut reads = Vec::new_in(alloc);
-            let env = solver.env(&mut tys, &world, &[], &mut reads).expect("env");
+            let env = solver.env(&mut tys, &world, &[], &mut reads)?;
             let pred = Pred::Trait { trait_: def_of("trait", name), args, polarity: Polarity::Positive };
             let goal = Goal { env, pred, bound: 0 };
             assert!(matches!(
@@ -2279,30 +2293,36 @@ goal <?f0 as Pointee>::Metadata == () => yes
                 Err(Stop::Error(SolveError::Malformed(_)))
             ));
         }
+        Ok(())
     }
 
     #[test]
-    fn union_heads_retains_ambiguous_buckets_and_flexible_targets() {
+    fn union_heads_retains_ambiguous_buckets_and_flexible_targets() -> Result<(), SolveError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = crate::testing::tys::TestTys::new();
-        let a = tys.mk(TyKind::Bool).expect("bool");
-        let b = tys.mk(TyKind::Char).expect("char");
-        let c = tys.mk(TyKind::Slice(a)).expect("slice");
-        let d = tys.mk(TyKind::Slice(b)).expect("slice");
-        let heads = union_heads(&tys, &[a, c, b, d], alloc).expect("rigid targets");
-        assert_eq!(&heads.get(&Shape::Slice).expect("slices")[..], &[c, d]);
-        let unknown = tys.fresh(VarKind::Ty).expect("variable");
+        let a = tys.mk(TyKind::Bool)?;
+        let b = tys.mk(TyKind::Char)?;
+        let c = tys.mk(TyKind::Slice(a))?;
+        let d = tys.mk(TyKind::Slice(b))?;
+        let Some(heads) = union_heads(&tys, &[a, c, b, d], alloc) else {
+            panic!("expected rigid union heads");
+        };
+        assert_eq!(heads.get(&Shape::Slice), Some(&[c, d][..]));
+        let unknown = tys.fresh(VarKind::Ty)?;
         assert!(union_heads(&tys, &[a, unknown], alloc).is_none());
-        let int = tys.fresh(VarKind::Int).expect("integer variable");
-        let float = tys.fresh(VarKind::Float).expect("float variable");
-        let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(5), List::EMPTY)).expect("alias");
-        let error = tys.mk(TyKind::Error).expect("error");
+        let int = tys.fresh(VarKind::Int)?;
+        let float = tys.fresh(VarKind::Float)?;
+        let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(5), List::EMPTY))?;
+        let error = tys.mk(TyKind::Error)?;
         for flexible in [int, float, alias, error] {
             assert!(union_heads(&tys, &[a, flexible], alloc).is_none());
         }
-        let pat = tys.mk(TyKind::Pat(b, List::EMPTY)).expect("pattern");
-        let heads = union_heads(&tys, &[b, pat], alloc).expect("pattern is a rigid head");
-        assert_eq!(&heads.get(&Shape::Pat).expect("patterns")[..], &[pat]);
+        let pat = tys.mk(TyKind::Pat(b, List::EMPTY))?;
+        let Some(heads) = union_heads(&tys, &[b, pat], alloc) else {
+            panic!("expected rigid union heads");
+        };
+        assert_eq!(heads.get(&Shape::Pat), Some(&[pat][..]));
+        Ok(())
     }
 
     #[test]

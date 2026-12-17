@@ -602,25 +602,25 @@ mod head_byte_tests {
     }
 
     #[test]
-    fn prematch_shared_tuple_dag_and_invalid_offsets() {
+    fn prematch_shared_tuple_dag_and_invalid_offsets() -> Result<(), crate::error::SolveError> {
         use crate::error::{Limit, Malformed, SolveError};
         use crate::testing::tys::TestTys;
         use crate::tys::Tys;
 
         let mut arena = TestTys::new();
-        let mut g = arena.mk(TyKind::Bool).unwrap();
+        let mut g = arena.mk(TyKind::Bool)?;
         let mut nodes = [TyKind::Bool; 33];
         let mut lists = [Ty(0); 65];
         for i in 0..32u32 {
-            let pair = arena.mk_list(&[g, g]).unwrap();
-            g = arena.mk(TyKind::Tuple(pair)).unwrap();
+            let pair = arena.mk_list(&[g, g])?;
+            g = arena.mk(TyKind::Tuple(pair))?;
             lists[crate::index(2 * i)] = Ty(i);
             lists[crate::index(2 * i + 1)] = Ty(i);
             nodes[crate::index(i + 1)] = TyKind::Tuple(List { start: 2 * i, len: 2 });
         }
         lists[64] = Ty(32);
         let p = Portable { nodes: &nodes, lists: &lists };
-        let goal = arena.mk_list(&[g]).unwrap();
+        let goal = arena.mk_list(&[g])?;
         let args = List { start: 64, len: 1 };
         let owner = blaze_own::Erased::new(blaze_own::testing::FailAt::at(blaze_own::testing::heap().alloc(), 0));
         let alloc = owner.handle();
@@ -640,6 +640,7 @@ mod head_byte_tests {
             check(huge, huge),
             Err(SolveError::Limit(Limit::Walk))
         );
+        Ok(())
     }
 
     #[test]
@@ -666,8 +667,9 @@ mod head_byte_tests {
     }
 
     #[test]
-    fn deep_ground_hash_separates_typenum_uint_bucket() {
+    fn deep_ground_hash_separates_typenum_uint_bucket() -> Result<(), crate::error::SolveError> {
         use super::{Columns, Fingerprint, columns_of, filter, fingerprint_goal};
+        use crate::error::{SolveError, row};
         use crate::testing::tys::TestTys;
         use crate::tys::Tys;
 
@@ -687,9 +689,13 @@ mod head_byte_tests {
         let b1_idx = Ty(2);
         nodes.push(TyKind::Adt(B1, List::EMPTY));
 
-        let build_portable_uint = |mut n: u32, nodes: &mut alloc::vec::Vec<TyKind>, lists: &mut alloc::vec::Vec<Ty>| -> Ty {
+        let build_portable_uint = |
+            mut n: u32,
+            nodes: &mut alloc::vec::Vec<TyKind>,
+            lists: &mut alloc::vec::Vec<Ty>
+        | -> Result<Ty, SolveError> {
             if n == 0 {
-                return uterm_idx;
+                return Ok(uterm_idx);
             }
             let mut bits = alloc::vec::Vec::new();
             while n > 0 {
@@ -698,34 +704,34 @@ mod head_byte_tests {
             }
             let mut cur = uterm_idx;
             for &bit in bits.iter().rev() {
-                let start = u32::try_from(lists.len()).unwrap();
+                let start = row(lists.len())?;
                 lists.push(cur);
                 lists.push(if bit == 0 { b0_idx } else { b1_idx });
-                let ty = Ty(u32::try_from(nodes.len()).unwrap());
+                let ty = Ty(row(nodes.len())?);
                 nodes.push(TyKind::Adt(UINT, List { start, len: 2 }));
                 cur = ty;
             }
-            cur
+            Ok(cur)
         };
 
         let mut impl_args = alloc::vec::Vec::new();
         for n in 0..650u32 {
-            let self_ty = build_portable_uint(n, &mut nodes, &mut lists);
-            let start = u32::try_from(lists.len()).unwrap();
+            let self_ty = build_portable_uint(n, &mut nodes, &mut lists)?;
+            let start = row(lists.len())?;
             lists.push(self_ty);
             impl_args.push(List { start, len: 1 });
         }
         // Generic wildcard impl `impl<U, B> Trait for UInt<U, B>` at index 650.
-        let p0 = Ty(u32::try_from(nodes.len()).unwrap());
+        let p0 = Ty(row(nodes.len())?);
         nodes.push(TyKind::Param(0));
-        let p1 = Ty(u32::try_from(nodes.len()).unwrap());
+        let p1 = Ty(row(nodes.len())?);
         nodes.push(TyKind::Param(1));
-        let gstart = u32::try_from(lists.len()).unwrap();
+        let gstart = row(lists.len())?;
         lists.push(p0);
         lists.push(p1);
-        let generic_self = Ty(u32::try_from(nodes.len()).unwrap());
+        let generic_self = Ty(row(nodes.len())?);
         nodes.push(TyKind::Adt(UINT, List { start: gstart, len: 2 }));
-        let ga_start = u32::try_from(lists.len()).unwrap();
+        let ga_start = row(lists.len())?;
         lists.push(generic_self);
         impl_args.push(List { start: ga_start, len: 1 });
 
@@ -734,19 +740,19 @@ mod head_byte_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cols = blaze_own::Vec::new_in(alloc);
         let stride = columns_of(&fps, &mut cols);
-        let columns = Columns { bytes: &cols, stride, len: u32::try_from(fps.len()).unwrap() };
+        let columns = Columns { bytes: &cols, stride, len: row(fps.len())? };
 
         // Construct goal `U512` in a solver TestTys arena.
         let mut arena = TestTys::new();
-        let uterm = arena.mk(TyKind::Adt(UTERM, List::EMPTY)).unwrap();
-        let b0 = arena.mk(TyKind::Adt(B0, List::EMPTY)).unwrap();
-        let b1 = arena.mk(TyKind::Adt(B1, List::EMPTY)).unwrap();
+        let uterm = arena.mk(TyKind::Adt(UTERM, List::EMPTY))?;
+        let b0 = arena.mk(TyKind::Adt(B0, List::EMPTY))?;
+        let b1 = arena.mk(TyKind::Adt(B1, List::EMPTY))?;
         let mut cur = uterm;
         for &bit in &[1u32, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
-            let l = arena.mk_list(&[cur, if bit == 0 { b0 } else { b1 }]).unwrap();
-            cur = arena.mk(TyKind::Adt(UINT, l)).unwrap();
+            let l = arena.mk_list(&[cur, if bit == 0 { b0 } else { b1 }])?;
+            cur = arena.mk(TyKind::Adt(UINT, l))?;
         }
-        let goal_list = arena.mk_list(&[cur]).unwrap();
+        let goal_list = arena.mk_list(&[cur])?;
         let gfp = fingerprint_goal(&arena, goal_list);
 
         let mut keep = blaze_own::Vec::new_in(alloc);
@@ -759,5 +765,6 @@ mod head_byte_tests {
         let mut shallow_keep = blaze_own::Vec::new_in(alloc);
         filter(&shallow_gfp, columns, &mut shallow_keep);
         assert!(shallow_keep.len() > 300, "control must prove shallow bytes alone pass >300 colliding even UInts, got {}", shallow_keep.len());
+        Ok(())
     }
 }

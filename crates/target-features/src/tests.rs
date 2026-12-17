@@ -112,7 +112,7 @@ fn multiversion_rejects_mismatched_dispatch_tables_before_resolving_levels() {
         ("wasm32", TargetArch::X86, "avx2"),
     ] {
         let result = Plan::new(triple, arch, &empty, &[level]);
-        assert_eq!(result.unwrap_err(), Refusal::ArchMismatch { triple, arch });
+        assert_eq!(result, Err(Refusal::ArchMismatch { triple, arch }));
     }
     let wasm = Plan::new("wasm32-unknown-unknown", TargetArch::Wasm, &empty, &["mvp"]);
     assert!(wasm.is_ok_and(|plan| plan.clones().is_empty()));

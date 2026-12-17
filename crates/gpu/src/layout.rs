@@ -2024,8 +2024,13 @@ mod cute_tests {
     use crate::schedule::TargetModel;
     use blaze_sim::Config;
 
+    fn offset_u32(layout: &CuteLayout, index: u32) -> Result<u32, LayoutAlgebraError> {
+        let offset = layout.eval_1d(index).ok_or(LayoutAlgebraError::Overflow)?;
+        u32::try_from(offset).map_err(|_| LayoutAlgebraError::Overflow)
+    }
+
     #[test]
-    fn unchecked_tile_extents_cannot_authorize_copies_or_inference() {
+    fn unchecked_tile_extents_cannot_authorize_copies_or_inference() -> Result<(), LayoutInferError> {
         // A broadcast fits in one element but its logical iteration count wraps u32.
         let broadcast = CuteLayout::strided_2d(65536, 65536, 0, 0);
         let mut dst = [7u8];
@@ -2044,7 +2049,7 @@ mod cute_tests {
             elem_bytes: 4,
             space: SpaceKind::Shared,
             constraint: LayoutConstraintKind::Strict(CuteLayout::row_major(64, 16)),
-        }).expect("strict tile");
+        })?;
         assert_eq!(
             infer_tile_layouts(&undersized, &TargetModel::NVIDIA_SM90),
             Err(LayoutInferError::InvalidNodeShape { node })
@@ -2056,11 +2061,12 @@ mod cute_tests {
             elem_bytes: 1,
             space: SpaceKind::Shared,
             constraint: LayoutConstraintKind::Free,
-        }).expect("free tile");
+        })?;
         assert_eq!(
             infer_tile_layouts(&graph, &TargetModel::NVIDIA_SM90),
             Err(LayoutInferError::Algebra { node, err: LayoutAlgebraError::Overflow })
         );
+        Ok(())
     }
 
     #[test]
@@ -2082,15 +2088,16 @@ mod cute_tests {
     }
 
     #[test]
-    fn swizzle_covering_the_address_width_reserves_the_partial_block() {
-        let bits = u8::try_from(usize::BITS).expect("GPU hosts use 32- or 64-bit pointers");
+    fn swizzle_covering_the_address_width_reserves_the_partial_block() -> Result<(), core::num::TryFromIntError> {
+        let bits = u8::try_from(usize::BITS)?;
         let layout = CuteLayout::row_major(1, 9)
             .with_swizzle(Swizzle::xor(bits - 1, 1, 1));
         assert_eq!(layout.offset(0, 8), Some(12));
         assert!(TileView::<u8, Shared>::new(&[0; 9], layout).is_none());
         let mut dst = [0; 16];
-        let tile = start_async_copy(&[1; 16], &mut dst, layout, 0).expect("copy").wait();
-        assert_eq!(tile.get(0, 8), Some(&1));
+        let copied = start_async_copy(&[1; 16], &mut dst, layout, 0)
+            .and_then(|copy| copy.wait().get(0, 8).copied());
+        assert_eq!(copied, Some(1));
         for identity in [
             Swizzle::xor(1, 0, bits),
             Swizzle::xor(bits, 0, 1),
@@ -2100,10 +2107,11 @@ mod cute_tests {
             assert_eq!(unchanged.span_elems(), 9);
             assert_eq!(unchanged.offset(0, 8), Some(8));
         }
+        Ok(())
     }
 
     #[test]
-    fn cute_2d_constructors_idx2crd_offset_and_transpose() {
+    fn cute_2d_constructors_idx2crd_offset_and_transpose() -> Result<(), LayoutAlgebraError> {
         let c = CuteLayout::row_major(4, 8).with_swizzle(Swizzle::xor(2, 0, 3));
         assert_eq!(c.rank, 2);
         assert_eq!((c.rows(), c.cols()), (4, 8));
@@ -2111,15 +2119,14 @@ mod cute_tests {
 
         let mut crd = [0u32; MAX_MODES];
         for idx in 0..c.size() {
-            let r = c.idx2crd(idx, &mut crd).expect("in bounds");
-            assert_eq!(r, 2);
+            assert_eq!(c.idx2crd(idx, &mut crd), Some(2));
             assert_eq!(c.eval_1d(idx), c.eval_nd(&crd[..2]));
             assert_eq!(c.eval_nd(&crd[..2]), c.offset(crd[0], crd[1]));
         }
         assert_eq!(c.eval_1d(32), None);
         assert_eq!(c.idx2crd(32, &mut crd), None);
 
-        let ct = c.transpose_2d().expect("transpose 2d");
+        let ct = c.transpose_2d()?;
         assert_eq!((ct.rows(), ct.cols()), (8, 4));
         for r in 0..4 {
             for col in 0..8 {
@@ -2127,10 +2134,11 @@ mod cute_tests {
                 assert_eq!(ct.offset(col, r), c.offset(r, col));
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn coalesce_and_compose_exact_examples() {
+    fn coalesce_and_compose_exact_examples() -> Result<(), LayoutAlgebraError> {
         // Col-major (4, 8):(1, 4) coalesces to 32:1; row-major (4, 8):(8, 1) does not.
         let cm = CuteLayout::col_major(4, 8);
         let cm_c = cm.coalesce();
@@ -2141,34 +2149,36 @@ mod cute_tests {
         assert_eq!(rm_c.active_modes(), &[Mode::new(4, 8), Mode::new(8, 1)]);
 
         // Mode-splitting composition: A = (4, 8):(8, 1), B = 8:2 -> (2, 4):(16, 1).
-        let b = CuteLayout::new(&[Mode::new(8, 2)]).expect("b");
-        let ab = rm.compose(&b).expect("compose");
+        let b = CuteLayout::new(&[Mode::new(8, 2)])?;
+        let ab = rm.compose(&b)?;
         assert_eq!(ab.active_modes(), &[Mode::new(2, 16), Mode::new(4, 1)]);
         for idx in 0..b.size() {
-            let b_off = u32::try_from(b.eval_1d(idx).expect("b_off")).expect("small layout");
+            let b_off = offset_u32(&b, idx)?;
             assert_eq!(ab.eval_1d(idx), rm.eval_1d(b_off));
         }
 
         // Non-divisible straddling composition is refused cleanly.
-        let bad_b = CuteLayout::new(&[Mode::new(5, 2)]).expect("bad_b");
+        let bad_b = CuteLayout::new(&[Mode::new(5, 2)])?;
         assert_eq!(rm.compose(&bad_b), Err(LayoutAlgebraError::NonDivisibleComposition));
 
         // Carry-violating multi-mode composition `(3, 2):(1, 2)` on `(4, 8):(8, 1)` is refused.
-        let carry_b = CuteLayout::new(&[Mode::new(3, 1), Mode::new(2, 2)]).expect("carry_b");
+        let carry_b = CuteLayout::new(&[Mode::new(3, 1), Mode::new(2, 2)])?;
         assert_eq!(rm.compose(&carry_b), Err(LayoutAlgebraError::NonDivisibleComposition));
+        Ok(())
     }
 
     #[test]
-    fn complement_logical_divide_and_inverses_exact() {
+    fn complement_logical_divide_and_inverses_exact() -> Result<(), LayoutAlgebraError> {
         let a = CuteLayout::row_major(4, 8); // (4, 8):(8, 1), size 32
-        let tiler = CuteLayout::new(&[Mode::new(2, 1), Mode::new(4, 4)]).expect("tiler");
-        let (tile, rest) = a.logical_divide(&tiler).expect("logical_divide");
+        let tiler = CuteLayout::new(&[Mode::new(2, 1), Mode::new(4, 4)])?;
+        let (tile, rest) = a.logical_divide(&tiler)?;
         assert_eq!(tile.size() * rest.size(), a.size());
 
         let mut seen = [false; 32];
         for t in 0..tile.size() {
             for r in 0..rest.size() {
-                let off = tile.eval_1d(t).expect("t") + rest.eval_1d(r).expect("r");
+                let off = tile.eval_1d(t).ok_or(LayoutAlgebraError::Overflow)?
+                    + rest.eval_1d(r).ok_or(LayoutAlgebraError::Overflow)?;
                 assert!(!seen[off], "duplicate offset {off} at ({t}, {r})");
                 seen[off] = true;
             }
@@ -2176,47 +2186,48 @@ mod cute_tests {
         assert!(seen.iter().all(|&x| x));
 
         // Right & left inverse of compact transpose `(4, 8):(8, 1)` are both `(8, 4):(4, 1)`.
-        let rinv = a.right_inverse().expect("right_inverse");
-        let linv = a.left_inverse().expect("left_inverse");
+        let rinv = a.right_inverse()?;
+        let linv = a.left_inverse()?;
         assert_eq!(rinv, linv);
         for k in 0..rinv.size() {
-            let idx = u32::try_from(rinv.eval_1d(k).expect("rinv")).expect("small layout");
+            let idx = offset_u32(&rinv, k)?;
             assert_eq!(a.eval_1d(idx), Some(crate::usize_from_u32(k)));
         }
         for i in 0..a.size() {
-            let off = u32::try_from(a.eval_1d(i).expect("a")).expect("small layout");
+            let off = offset_u32(&a, i)?;
             assert_eq!(linv.eval_1d(off), Some(crate::usize_from_u32(i)));
         }
 
         // Strided injective layout `(2, 3):(2, 12)` has an exact left inverse.
-        let strided = CuteLayout::new(&[Mode::new(2, 2), Mode::new(3, 12)]).expect("strided");
-        let s_linv = strided.left_inverse().expect("strided left_inverse");
+        let strided = CuteLayout::new(&[Mode::new(2, 2), Mode::new(3, 12)])?;
+        let s_linv = strided.left_inverse()?;
         for i in 0..strided.size() {
-            let off = u32::try_from(strided.eval_1d(i).expect("off")).expect("small layout");
+            let off = offset_u32(&strided, i)?;
             assert_eq!(s_linv.eval_1d(off), Some(crate::usize_from_u32(i)));
         }
 
         // Broadcast layout `(2, 4):(0, 1)` has a valid right inverse `4:2` but no left inverse.
-        let bcast = CuteLayout::new(&[Mode::new(2, 0), Mode::new(4, 1)]).expect("bcast");
-        let b_rinv = bcast.right_inverse().expect("bcast right_inverse");
+        let bcast = CuteLayout::new(&[Mode::new(2, 0), Mode::new(4, 1)])?;
+        let b_rinv = bcast.right_inverse()?;
         assert_eq!(b_rinv.size(), 4);
         for k in 0..b_rinv.size() {
-            let idx = u32::try_from(b_rinv.eval_1d(k).expect("idx")).expect("small layout");
+            let idx = offset_u32(&b_rinv, k)?;
             assert_eq!(bcast.eval_1d(idx), Some(crate::usize_from_u32(k)));
         }
         assert_eq!(bcast.left_inverse(), Err(LayoutAlgebraError::NonInjective));
+        Ok(())
     }
 
     #[test]
-    fn tv_layout_aosoa_sme2_and_bank_conflicts() {
+    fn tv_layout_aosoa_sme2_and_bank_conflicts() -> Result<(), LayoutAlgebraError> {
         // 1. 2D Thread-Value partition of 8x8 tile across 2x4 threads owning 4x2 values each.
-        let tv = TvLayout::from_2d_partition(2, 4, 4, 2).expect("tv");
+        let tv = TvLayout::from_2d_partition(2, 4, 4, 2)?;
         assert_eq!(tv.num_threads(), 8);
         assert_eq!(tv.vals_per_thread(), 8);
         let mut hit = [false; 64];
         for tid in 0..tv.num_threads() {
             for vid in 0..tv.vals_per_thread() {
-                let off = tv.coord_for(tid, vid).expect("coord");
+                let off = tv.coord_for(tid, vid).ok_or(LayoutAlgebraError::Overflow)?;
                 assert!(!hit[off], "TV collision at ({tid}, {vid}) -> {off}");
                 hit[off] = true;
             }
@@ -2224,7 +2235,7 @@ mod cute_tests {
         assert!(hit.iter().all(|&x| x));
 
         // 2. CPU AoSoA layout: 10 entities, 3 fields, SIMD width 4 -> 3 blocks × 3 fields × 4 lanes.
-        let aosoa = CuteLayout::aosoa(10, 3, 4).expect("aosoa");
+        let aosoa = CuteLayout::aosoa(10, 3, 4)?;
         assert_eq!(aosoa.active_modes(), &[Mode::new(4, 1), Mode::new(3, 4), Mode::new(3, 12)]);
         assert_eq!(aosoa.size(), 36);
         assert_eq!(aosoa.coalesce().active_modes(), &[Mode::new(36, 1)]);
@@ -2234,7 +2245,7 @@ mod cute_tests {
         }
 
         // 3. Arm SME2 ZA tile: 32x32 tiled into 2x2 contiguous 16x16 ZA sub-tiles.
-        let za = CuteLayout::sme2_za_tile(32, 32, 16, 16).expect("za");
+        let za = CuteLayout::sme2_za_tile(32, 32, 16, 16)?;
         assert_eq!(za.size(), 1024);
         assert_eq!(za.cosize(), 1024);
         let mut za_hit = [false; 1024];
@@ -2243,8 +2254,8 @@ mod cute_tests {
                 let tile_base = (om * 2 + on) * 256;
                 for sm in 0..16 {
                     for sn in 0..16 {
-                        let off = za.eval_nd(&[sm, om, sn, on]).expect("za off");
-                        assert_eq!(off, crate::usize_from_u32(tile_base + sm * 16 + sn));
+                        let off = crate::usize_from_u32(tile_base + sm * 16 + sn);
+                        assert_eq!(za.eval_nd(&[sm, om, sn, on]), Some(off));
                         assert!(!za_hit[off]);
                         za_hit[off] = true;
                     }
@@ -2252,7 +2263,7 @@ mod cute_tests {
             }
         }
         assert!(za_hit.iter().all(|&x| x));
-        let za_t = za.transpose_2d().expect("za transpose");
+        let za_t = za.transpose_2d()?;
         assert_eq!(za_t.eval_nd(&[3, 1, 7, 0]), za.eval_nd(&[7, 0, 3, 1]));
         assert_eq!(CuteLayout::sme2_za_tile(30, 32, 16, 16), Err(LayoutAlgebraError::IncompatibleTarget));
 
@@ -2265,10 +2276,11 @@ mod cute_tests {
         let swizzled = CuteLayout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
         assert!(swizzled.check_bank_conflicts(4, BankConfig::NVIDIA_32).is_ok());
         assert!(naive.check_bank_conflicts(4, TargetModel::CPU_NEON_SME.bank_config()).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn infer_tile_layouts_three_stage_gpu_and_cpu() {
+    fn infer_tile_layouts_three_stage_gpu_and_cpu() -> Result<(), LayoutInferError> {
         // 1. GPU (NVIDIA SM90): Strict swizzled MMA tile -> Common copy -> Common transpose + Free staging.
         let strict_mma = CuteLayout::row_major(32, 32).with_swizzle(Swizzle::xor(5, 0, 5));
         let mut g = LayoutGraph::new();
@@ -2279,8 +2291,7 @@ mod cute_tests {
                 elem_bytes: 4,
                 space: SpaceKind::Shared,
                 constraint: LayoutConstraintKind::Strict(strict_mma),
-            })
-            .expect("n_strict");
+            })?;
         let n_common = g
             .add_node(LayoutNode {
                 rows: 32,
@@ -2288,8 +2299,7 @@ mod cute_tests {
                 elem_bytes: 4,
                 space: SpaceKind::Shared,
                 constraint: LayoutConstraintKind::Common,
-            })
-            .expect("n_common");
+            })?;
         let n_trans = g
             .add_node(LayoutNode {
                 rows: 32,
@@ -2297,8 +2307,7 @@ mod cute_tests {
                 elem_bytes: 4,
                 space: SpaceKind::Shared,
                 constraint: LayoutConstraintKind::Common,
-            })
-            .expect("n_trans");
+            })?;
         let n_free = g
             .add_node(LayoutNode {
                 rows: 64,
@@ -2306,17 +2315,18 @@ mod cute_tests {
                 elem_bytes: 2,
                 space: SpaceKind::Shared,
                 constraint: LayoutConstraintKind::Free,
-            })
-            .expect("n_free");
-        g.add_edge(n_strict, n_common, LayoutEdgeKind::Copy).expect("e0");
-        g.add_edge(n_common, n_trans, LayoutEdgeKind::Transpose).expect("e1");
-        g.add_edge(n_free, n_strict, LayoutEdgeKind::MatMulA).expect("e2");
+            })?;
+        g.add_edge(n_strict, n_common, LayoutEdgeKind::Copy)?;
+        g.add_edge(n_common, n_trans, LayoutEdgeKind::Transpose)?;
+        g.add_edge(n_free, n_strict, LayoutEdgeKind::MatMulA)?;
 
-        let sol = infer_tile_layouts(&g, &TargetModel::NVIDIA_SM90).expect("SM90 inference succeeds");
+        let sol = infer_tile_layouts(&g, &TargetModel::NVIDIA_SM90)?;
         assert_eq!(sol.layout(n_strict), Some(strict_mma));
         assert_eq!(sol.layout(n_common), Some(strict_mma));
-        assert_eq!(sol.layout(n_trans), Some(strict_mma.transpose_2d().expect("t")));
-        let free_l = sol.layout(n_free).expect("free synthesized");
+        let transposed = strict_mma.transpose_2d()
+            .map_err(|err| LayoutInferError::Algebra { node: n_trans, err })?;
+        assert_eq!(sol.layout(n_trans), Some(transposed));
+        let free_l = sol.layout(n_free).ok_or(LayoutInferError::CannotSynthesize { node: n_free })?;
         assert!(free_l.check_bank_conflicts(2, TargetModel::NVIDIA_SM90.bank_config()).is_ok());
         assert!(!free_l.swizzle.is_none(), "64x64 FP16 shared tile should synthesize an XOR swizzle");
 
@@ -2330,8 +2340,7 @@ mod cute_tests {
                 elem_bytes: 4,
                 space: SpaceKind::Shared,
                 constraint: LayoutConstraintKind::Strict(strict_mma),
-            })
-            .expect("a0");
+            })?;
         let mid = g_bad
             .add_node(LayoutNode {
                 rows: 32,
@@ -2339,8 +2348,7 @@ mod cute_tests {
                 elem_bytes: 4,
                 space: SpaceKind::Shared,
                 constraint: LayoutConstraintKind::Common,
-            })
-            .expect("mid");
+            })?;
         let a1 = g_bad
             .add_node(LayoutNode {
                 rows: 32,
@@ -2348,10 +2356,9 @@ mod cute_tests {
                 elem_bytes: 4,
                 space: SpaceKind::Shared,
                 constraint: LayoutConstraintKind::Strict(other_strict),
-            })
-            .expect("a1");
-        g_bad.add_edge(a0, mid, LayoutEdgeKind::Copy).expect("e0");
-        g_bad.add_edge(mid, a1, LayoutEdgeKind::Elementwise).expect("e1");
+            })?;
+        g_bad.add_edge(a0, mid, LayoutEdgeKind::Copy)?;
+        g_bad.add_edge(mid, a1, LayoutEdgeKind::Elementwise)?;
         assert_eq!(
             infer_tile_layouts(&g_bad, &TargetModel::NVIDIA_SM90),
             Err(LayoutInferError::StrictConflict { edge: 1, from: mid, to: a1 })
@@ -2366,8 +2373,7 @@ mod cute_tests {
                 elem_bytes: 4,
                 space: SpaceKind::Shared,
                 constraint: LayoutConstraintKind::Strict(CuteLayout::row_major(32, 32)),
-            })
-            .expect("bank_node");
+            })?;
         assert!(matches!(
             infer_tile_layouts(&g_bank, &TargetModel::APPLE_M4),
             Err(LayoutInferError::BankConflict { node: 0, .. })
@@ -2383,8 +2389,7 @@ mod cute_tests {
                 elem_bytes: 4,
                 space: SpaceKind::Shared,
                 constraint: LayoutConstraintKind::Free,
-            })
-            .expect("cpu_s");
+            })?;
         let cpu_za = g_cpu
             .add_node(LayoutNode {
                 rows: 32,
@@ -2392,35 +2397,37 @@ mod cute_tests {
                 elem_bytes: 4,
                 space: SpaceKind::TensorMem,
                 constraint: LayoutConstraintKind::Free,
-            })
-            .expect("cpu_za");
-        let cpu_sol = infer_tile_layouts(&g_cpu, &TargetModel::CPU_NEON_SME).expect("CPU inference succeeds");
-        let blocked = cpu_sol.layout(cpu_s).expect("AoSoA tile");
+            })?;
+        let cpu_sol = infer_tile_layouts(&g_cpu, &TargetModel::CPU_NEON_SME)?;
+        let blocked = cpu_sol.layout(cpu_s).ok_or(LayoutInferError::CannotSynthesize { node: cpu_s })?;
         assert_eq!((blocked.rows(), blocked.cols()), (32, 4));
         assert_eq!(blocked.offset(15, 3), Some(63));
         assert_eq!(blocked.offset(16, 0), Some(64));
         assert_eq!(blocked.offset(31, 3), Some(127));
-        assert_eq!(cpu_sol.layout(cpu_za), Some(CuteLayout::sme2_za_tile(32, 32, 16, 16).expect("za")));
+        let za = CuteLayout::sme2_za_tile(32, 32, 16, 16)
+            .map_err(|err| LayoutInferError::Algebra { node: cpu_za, err })?;
+        assert_eq!(cpu_sol.layout(cpu_za), Some(za));
 
         // TensorMem on Apple M4 (`tensor_mem_bytes == 0`) fails with IncompatibleTarget.
         assert_eq!(
             infer_tile_layouts(&g_cpu, &TargetModel::APPLE_M4),
             Err(LayoutInferError::Algebra { node: cpu_za, err: LayoutAlgebraError::IncompatibleTarget })
         );
+        Ok(())
     }
 
     #[test]
     fn blaze_sim_cute_algebra_laws() {
-        blaze_sim::check(Config::cases(200), |tape| {
+        fn check_case(tape: &blaze_sim::Tape) -> Result<(), LayoutAlgebraError> {
             // Draw random 1..=3 mode layout `A`.
-            let rank_a = usize::try_from(tape.range(1..4, "rank_a")).expect("bounded draw");
+            let rank_a = tape.int_in(1usize..=3, "rank_a");
             let mut modes_a = [Mode::UNIT; MAX_MODES];
             for m in &mut modes_a[..rank_a] {
-                let s = u32::try_from(tape.range(1..7, "sa")).expect("bounded draw");
-                let d = u32::try_from(tape.range(0..9, "da")).expect("bounded draw");
+                let s = tape.int_in(1..=6, "sa");
+                let d = tape.int_in(0..=8, "da");
                 *m = Mode::new(s, d);
             }
-            let a = CuteLayout::new(&modes_a[..rank_a]).expect("valid A");
+            let a = CuteLayout::new(&modes_a[..rank_a])?;
 
             // Law 1: `coalesce` preserves `size()` and every `eval_1d(i)` and is idempotent.
             let ac = a.coalesce();
@@ -2431,33 +2438,33 @@ mod cute_tests {
             }
 
             // Law 2: `right_inverse` satisfies `A(A_rinv(k)) == k` for every `k in 0..A_rinv.size()`.
-            let rinv = a.right_inverse().expect("right_inverse");
+            let rinv = a.right_inverse()?;
             for k in 0..rinv.size() {
-                let idx = u32::try_from(rinv.eval_1d(k).expect("rinv idx")).expect("small layout");
+                let idx = offset_u32(&rinv, k)?;
                 assert_eq!(a.eval_1d(idx), Some(crate::usize_from_u32(k)));
             }
 
             // Law 3: `left_inverse`, when `Ok`, satisfies `L(A(i)) == i` for every `i in 0..A.size()`.
             if let Ok(linv) = a.left_inverse() {
                 for i in 0..a.size() {
-                    let off = u32::try_from(a.eval_1d(i).expect("a off")).expect("small layout");
+                    let off = offset_u32(&a, i)?;
                     assert_eq!(linv.eval_1d(off), Some(crate::usize_from_u32(i)));
                 }
             }
 
             // Law 4: `compose` satisfies `(A ∘ B)(c) == A(B(c))` whenever `Ok` and `B(c) < A.size()`.
-            let rank_b = usize::try_from(tape.range(1..3, "rank_b")).expect("bounded draw");
+            let rank_b = tape.int_in(1usize..=2, "rank_b");
             let mut modes_b = [Mode::UNIT; MAX_MODES];
             for m in &mut modes_b[..rank_b] {
-                let s = u32::try_from(tape.range(1..6, "sb")).expect("bounded draw");
-                let d = u32::try_from(tape.range(0..7, "db")).expect("bounded draw");
+                let s = tape.int_in(1..=5, "sb");
+                let d = tape.int_in(0..=6, "db");
                 *m = Mode::new(s, d);
             }
-            let b = CuteLayout::new(&modes_b[..rank_b]).expect("valid B");
+            let b = CuteLayout::new(&modes_b[..rank_b])?;
             if let Ok(ab) = a.compose(&b) {
                 assert_eq!(ab.size(), b.size());
                 for c in 0..b.size() {
-                    let b_off = u32::try_from(b.eval_1d(c).expect("b_off")).expect("small layout");
+                    let b_off = offset_u32(&b, c)?;
                     if b_off < a.size() {
                         assert_eq!(
                             ab.eval_1d(c),
@@ -2470,9 +2477,9 @@ mod cute_tests {
 
             // Law 5: `logical_divide` on a bijective permuted 2D/3D layout with a dividing tiler
             // is a strict bijection on `0..A.size()`.
-            let s0 = u32::try_from(tape.range(1..5, "d0")).expect("bounded draw");
-            let s1 = u32::try_from(tape.range(1..5, "d1")).expect("bounded draw");
-            let s2 = u32::try_from(tape.range(1..4, "d2")).expect("bounded draw");
+            let s0 = tape.int_in(1..=4, "d0");
+            let s1 = tape.int_in(1..=4, "d1");
+            let s2 = tape.int_in(1..=3, "d2");
             let perm_choice = tape.range(0..3, "perm");
             let bij = match perm_choice {
                 0 => CuteLayout::new(&[
@@ -2490,15 +2497,15 @@ mod cute_tests {
                     Mode::new(s1, s0 * s2),
                     Mode::new(s2, 1),
                 ]),
-            }
-            .expect("bijective layout");
-            let tiler = CuteLayout::new(&[Mode::new(s0, 1)]).expect("tiler");
-            let (tile, rest) = bij.logical_divide(&tiler).expect("logical_divide");
+            }?;
+            let tiler = CuteLayout::new(&[Mode::new(s0, 1)])?;
+            let (tile, rest) = bij.logical_divide(&tiler)?;
             assert_eq!(tile.size() * rest.size(), bij.size());
             let mut seen = [false; 64];
             for t in 0..tile.size() {
                 for r in 0..rest.size() {
-                    let off = tile.eval_1d(t).expect("t") + rest.eval_1d(r).expect("r");
+                    let off = tile.eval_1d(t).ok_or(LayoutAlgebraError::Overflow)?
+                        + rest.eval_1d(r).ok_or(LayoutAlgebraError::Overflow)?;
                     assert!(!seen[off], "logical_divide collision at {off}");
                     seen[off] = true;
                 }
@@ -2506,6 +2513,11 @@ mod cute_tests {
             for &hit in &seen[..crate::usize_from_u32(bij.size())] {
                 assert!(hit, "logical_divide missed offset");
             }
+            Ok(())
+        }
+
+        blaze_sim::check(Config::cases(200), |tape| {
+            assert_eq!(check_case(tape), Ok(()));
         });
     }
 }

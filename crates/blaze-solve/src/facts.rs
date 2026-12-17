@@ -276,7 +276,7 @@ impl ImplHeader<'_> {
 
 #[cfg(test)]
 #[test]
-fn impl_header_checks_trait_and_binder_column() {
+fn impl_header_checks_trait_and_binder_column() -> Result<(), Stop> {
     let h = ImplHeader {
         generics: 0,
         polarity: ImplPolarity::Positive,
@@ -289,11 +289,12 @@ fn impl_header_checks_trait_and_binder_column() {
         portable: Portable { nodes: &[TyKind::Bool], lists: &[Ty(0)] },
         digest: 0,
     };
-    assert!(h.checked_binders().unwrap().for_trait(Def(1)).is_ok());
+    assert_eq!(h.checked_binders()?.for_trait(Def(1))?.trait_, Def(1));
     assert!(h.for_trait(Def(2)).is_err());
     assert!(ImplHeader { where_clause_bounds: &[1], ..h }.checked_binders().is_err());
     assert!(ImplHeader { where_clause_bounds: &[1, 0], ..h }.checked_binders().is_ok());
     assert!(ImplHeader { where_clause_bounds: &[1, 0, 1], ..h }.checked_binders().is_err());
+    Ok(())
 }
 
 /// The impls of a trait that may apply to a self shape: the shape's bucket, then the blanket

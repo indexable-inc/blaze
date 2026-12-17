@@ -1269,12 +1269,12 @@ impl World {
 
 #[cfg(test)]
 #[test]
-fn named_lifetimes_use_dense_slots_per_impl_and_rigid_names_per_case() {
+fn named_lifetimes_use_dense_slots_per_impl_and_rigid_names_per_case() -> Parsed<()> {
     let file = super::parse::parse_file(
         "trait T<X: ?Sized>\nimpl @A<X: ?Sized> T<&'b X> for &'a X\nimpl @B T<&'b u16> for &'b u16\n",
-    ).unwrap();
+    )?;
     let decls: Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
-    let world = World::build(&decls).unwrap();
+    let world = World::build(&decls)?;
     let slot = |label: &str, index: u32| {
         let args = world.impls[&def_of("impl", label)].args;
         let t = world.table.lists[crate::index(args.start + index)];
@@ -1291,20 +1291,21 @@ fn named_lifetimes_use_dense_slots_per_impl_and_rigid_names_per_case() {
     let mut tys = TestTys::new();
     let mut vars = HashMap::new();
     let mut arena = Arena { tys: &mut tys, vars: &mut vars };
-    let mut named = |name: &str| world.names.region(&mut arena, 1, &Lt::Named(name.to_string())).unwrap();
-    let first = named("a");
-    assert_eq!(first, named("a"));
-    assert_ne!(first, named("b"));
+    let mut named = |name: &str| world.names.region(&mut arena, 1, &Lt::Named(name.to_string()));
+    let first = named("a")?;
+    assert_eq!(first, named("a")?);
+    assert_ne!(first, named("b")?);
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn family_buckets_merge_numeric_heads_in_key_order_then_blankets() {
+fn family_buckets_merge_numeric_heads_in_key_order_then_blankets() -> Parsed<()> {
     let file = super::parse::parse_file(
         "trait T\nimpl @U T for u8\nimpl @F T for f32\nimpl @I T for i32\nimpl @B<X: ?Sized> T for X\n",
-    ).unwrap();
+    )?;
     let decls: Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
-    let world = World::build(&decls).unwrap();
+    let world = World::build(&decls)?;
     let tr = def_of("trait", "T");
     let id = |name| def_of("impl", name);
     let mut ints = [id("U"), id("I")];
@@ -1312,6 +1313,7 @@ fn family_buckets_merge_numeric_heads_in_key_order_then_blankets() {
     assert_eq!(world.buckets[&(tr, Shape::AnyInt)].impls.as_slice(), &[ints[0], ints[1], id("B")]);
     assert_eq!(world.buckets[&(tr, Shape::AnyFloat)].impls.as_slice(), &[id("F"), id("B")]);
     assert_eq!(world.buckets[&(tr, Shape::Blanket)].impls.as_slice(), &[id("B")]);
+    Ok(())
 }
 
 impl Facts for World {

@@ -2183,7 +2183,7 @@ mod tests {
     use blaze_own::{Erased, testing::{Counting, TestHeap}};
 
     #[test]
-    fn scalar_operations_preserve_width_or_refuse_unsupported_math() {
+    fn scalar_operations_preserve_width_or_refuse_unsupported_math() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
@@ -2197,7 +2197,8 @@ mod tests {
                 (AirGpuTy::F32, BinaryOp::Pow, None),
                 (AirGpuTy::F32, BinaryOp::Atan2, None),
             ] {
-                let mut m = AirGpuModule::new();
+                let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+                let m = &mut *m_guard;
                 let port = (ty, Uniformity::Uniform, EffectMask::PURE);
                 let root = m.create_region(RegionKind::FuncRoot, &[port, port]);
                 let lhs = m.region_params(root)[0];
@@ -2208,10 +2209,10 @@ mod tests {
                 );
                 m.seal_region(root, &[node], &[]);
                 m.push_func("binary", root, true, [1, 1, 1]);
-                let verified = verify_module(&m).expect("verify binary kernel");
+                let verified = verify_module(&m).map_err(|e| e.describe())?;
                 let emitted = emit_ptx(&m, &verified, 0, PtxEmitOpts::new());
                 if let Some(instruction) = expected {
-                    let ptx = emitted.expect("emit shift");
+                    let ptx = emitted.map_err(|e| e.describe())?;
                     if ty == AirGpuTy::U64 || ty == AirGpuTy::I64 {
                         assert!(ptx.as_str().contains("cvt.u32.u64 %r_tmp, %v1;"));
                         assert!(ptx.as_str().contains("and.b32 %r_tmp, %r_tmp, 63;"));
@@ -2223,7 +2224,6 @@ mod tests {
                 } else {
                     assert!(matches!(emitted, Err(LowerGpuError::UnsupportedOperation { .. })));
                 }
-                m.free();
             }
             for (ty, op) in [
                 (AirGpuTy::F32, UnaryOp::Exp),
@@ -2231,7 +2231,8 @@ mod tests {
                 (AirGpuTy::F64, UnaryOp::Sin),
                 (AirGpuTy::F64, UnaryOp::Cos),
             ] {
-                let mut m = AirGpuModule::new();
+                let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+                let m = &mut *m_guard;
                 let port = (ty, Uniformity::Uniform, EffectMask::PURE);
                 let root = m.create_region(RegionKind::FuncRoot, &[port]);
                 let arg = m.region_params(root)[0];
@@ -2241,24 +2242,25 @@ mod tests {
                 );
                 m.seal_region(root, &[node], &[]);
                 m.push_func("unary", root, true, [1, 1, 1]);
-                let verified = verify_module(&m).expect("verify unary kernel");
+                let verified = verify_module(&m).map_err(|e| e.describe())?;
                 assert!(matches!(
                     emit_ptx(&m, &verified, 0, PtxEmitOpts::new()),
                     Err(LowerGpuError::UnsupportedOperation { .. })
                 ));
-                m.free();
             }
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn static_shared_budget_includes_padding_before_wide_tiles() {
+    fn static_shared_budget_includes_padding_before_wide_tiles() -> Result<(), &'static str> {
         use crate::gpu::{CuteLayoutAnnotation, CuteTileAnnotation};
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let mut m = AirGpuModule::new();
+            let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+            let m = &mut *m_guard;
             let port = |elem| (
                 AirGpuTy::Ptr { elem, space: AddrSpace::Shared },
                 Uniformity::Uniform,
@@ -2277,22 +2279,23 @@ mod tests {
             }
             m.seal_region(root, &[], &[]);
             m.push_func("padded", root, true, [1, 1, 1]);
-            let verified = verify_module(&m).expect("valid scalar tiles");
+            let verified = verify_module(&m).map_err(|e| e.describe())?;
             assert!(matches!(
                 emit_ptx(&m, &verified, 0, PtxEmitOpts::new()),
                 Err(LowerGpuError::UnsupportedOperation { .. })
             ));
-            m.free();
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn declarations_are_entry_local_and_require_addressable_storage() {
+    fn declarations_are_entry_local_and_require_addressable_storage() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let mut m = AirGpuModule::new();
+            let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+            let m = &mut *m_guard;
             for (name, ty) in [
                 ("chosen", AirGpuTy::U32),
                 ("unrelated", AirGpuTy::Scalar(ScalarTy::F16)),
@@ -2318,8 +2321,8 @@ mod tests {
             );
             m.seal_region(root, &[tile], &[m.node_outputs(tile)[0]]);
             m.push_func("tile_ports", root, true, [1, 1, 1]);
-            let verified = verify_module(&m).expect("verify independent entries");
-            let ptx = emit_ptx(&m, &verified, 0, PtxEmitOpts::new()).expect("emit chosen entry");
+            let verified = verify_module(&m).map_err(|e| e.describe())?;
+            let ptx = emit_ptx(&m, &verified, 0, PtxEmitOpts::new()).map_err(|e| e.describe())?;
             assert!(ptx.as_str().contains(".reg .u32 %v0;"));
             assert!(!ptx.as_str().contains(".reg .u64 %v"));
             ptx.free();
@@ -2329,18 +2332,19 @@ mod tests {
                     Err(LowerGpuError::UnsupportedOperation { .. })
                 ));
             }
-            m.free();
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn precision_boundaries_survive_ptx_lowering() {
+    fn precision_boundaries_survive_ptx_lowering() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
             for policy in [NumericPolicy::STRICT, NumericPolicy::RELAXED] {
-                let mut m = AirGpuModule::new();
+                let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+                let m = &mut *m_guard;
                 let port = (AirGpuTy::F64, Uniformity::Uniform, EffectMask::PURE);
                 let root = m.create_region(RegionKind::FuncRoot, &[port]);
                 let arg = m.region_params(root)[0];
@@ -2364,8 +2368,8 @@ mod tests {
                 );
                 m.seal_region(root, &[mul, add, rsqrt, cast], &[]);
                 m.push_func("precision", root, true, [1, 1, 1]);
-                let verified = verify_module(&m).expect("verify precision kernel");
-                let ptx = emit_ptx(&m, &verified, 0, PtxEmitOpts::new()).expect("emit precision");
+                let verified = verify_module(&m).map_err(|e| e.describe())?;
+                let ptx = emit_ptx(&m, &verified, 0, PtxEmitOpts::new()).map_err(|e| e.describe())?;
                 let src = ptx.as_str();
                 assert_eq!(src.contains("fma.rn.f64 %v2"), policy.contract_fma);
                 assert_eq!(src.contains("add.rn.f64 %v2"), !policy.contract_fma);
@@ -2374,14 +2378,14 @@ mod tests {
                 assert!(src.contains("setp.nan.f64 %p_nan, %v0, %v0;"));
                 assert!(src.contains("@%p_nan mov.u64 %v4, 0;"));
                 ptx.free();
-                m.free();
             }
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn fused_reduce_consumes_the_typed_map_result() {
+    fn fused_reduce_consumes_the_typed_map_result() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
@@ -2391,7 +2395,8 @@ mod tests {
                 (ScalarTy::F32, MonoidOp::Min),
                 (ScalarTy::F64, MonoidOp::Max),
             ] {
-                let mut m = AirGpuModule::new();
+                let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+                let m = &mut *m_guard;
                 let ptr = AirGpuTy::Ptr { elem: ScalarTy::U32, space: AddrSpace::Constant };
                 let result = (AirGpuTy::Scalar(dst), Uniformity::Uniform, EffectMask::PURE);
                 let root = m.create_region(RegionKind::FuncRoot, &[
@@ -2422,12 +2427,12 @@ mod tests {
                 );
                 m.seal_region(root, &[pipeline], &[m.node_outputs(pipeline)[1]]);
                 m.push_func("mapped", root, true, [1, 1, 1]);
-                let verified = verify_module(&m).expect("verify fused map");
+                let verified = verify_module(&m).map_err(|e| e.describe())?;
                 let emitted = emit_ptx(&m, &verified, 0, PtxEmitOpts::new());
                 if dst == ScalarTy::Bool {
                     assert!(matches!(emitted, Err(LowerGpuError::UnsupportedOperation { .. })));
                 } else {
-                    let ptx = emitted.expect("emit widened map");
+                    let ptx = emitted.map_err(|e| e.describe())?;
                     assert!(ptx.as_str().contains("ld.global.u32 %f_cur1, [%rd_addr];"));
                     if dst == ScalarTy::F32 {
                         assert!(ptx.as_str().contains("setp.lt.f32 %p_tmp, %v5, %v4;"));
@@ -2443,18 +2448,19 @@ mod tests {
                     assert!(!ptx.as_str().contains("mov.u64 %f_cur"));
                     ptx.free();
                 }
-                m.free();
             }
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn pointer_select_and_branch_ports_keep_full_addresses() {
+    fn pointer_select_and_branch_ports_keep_full_addresses() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let mut m = AirGpuModule::new();
+            let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+            let m = &mut *m_guard;
             let ptr = (
                 AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global },
                 Uniformity::Uniform,
@@ -2481,16 +2487,16 @@ mod tests {
             );
             m.seal_region(root, &[select, branch], &[]);
             m.push_func("addresses", root, true, [1, 1, 1]);
-            let verified = verify_module(&m).expect("verify pointer kernel");
-            let ptx = emit_ptx(&m, &verified, 0, PtxEmitOpts::new()).expect("emit pointer kernel");
+            let verified = verify_module(&m).map_err(|e| e.describe())?;
+            let ptx = emit_ptx(&m, &verified, 0, PtxEmitOpts::new()).map_err(|e| e.describe())?;
             assert!(ptx.as_str().contains("selp.u64 %v3, %v1, %v2, %p_v0;"));
             assert!(ptx.as_str().contains("mov.u64 %v4, %v3;"));
             assert!(ptx.as_str().contains("mov.u64 %v5, %v3;"));
             assert!(ptx.as_str().contains("mov.u64 %v6, %v4;"));
             assert!(ptx.as_str().contains("mov.u64 %v6, %v5;"));
             ptx.free();
-            m.free();
         }
         counting.assert_empty();
+        Ok(())
     }
 }

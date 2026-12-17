@@ -904,9 +904,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn placeholder_universe_cannot_wrap_into_the_root() {
+    fn placeholder_universe_cannot_wrap_into_the_root() -> crate::testing::parse::Parsed<()> {
         let alloc = blaze_own::testing::heap().alloc();
-        let world = crate::testing::world::World::build(&[]).expect("empty world");
+        let world = crate::testing::world::World::build(&[])?;
         let mut universe = u32::MAX;
         let mut added = guard(CapVec::new(), alloc);
         let mut cx = Cx {
@@ -932,13 +932,14 @@ mod tests {
         assert_eq!(cx.fresh_args(u32::MAX), Err(limit));
         assert_eq!(*cx.universe, 0);
         assert_eq!(cx.tys.var_count(), 0);
+        Ok(())
     }
 
     #[test]
-    fn equivalent_headers_survive_and_chains_take_linear_queries() {
+    fn equivalent_headers_survive_and_chains_take_linear_queries() -> Result<(), Stop> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut resps = crate::canon::Responses::new_in(alloc);
-        let resp = resps.no_constraints(0, Certainty::Yes, Via::None).expect("response");
+        let resp = resps.no_constraints(0, Certainty::Yes, Via::None)?;
         let m = Merger { resps: &mut resps, vars: 0, bail: None };
         let mut rows = guard(CapVec::new(), alloc);
         let row = |id| Done { cand: Cand::new(Source::Impl(Def(id)), Rule::Certain(Certainty::Yes)), resp };
@@ -949,7 +950,7 @@ mod tests {
         filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::NotAllowed, &mut rows.0, &mut |a, b| {
             queries += 1;
             Ok(a.0 > b.0)
-        }).expect("chain");
+        })?;
         assert_eq!(queries, 2 * 63);
         assert_eq!(rows.0.len(), 1);
         assert_eq!(rows.0[0].cand.source, Source::Impl(Def(63)));
@@ -957,9 +958,10 @@ mod tests {
         with alloc = alloc { rows.0.push(row(64)); }
         filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::Allowed, &mut rows.0, &mut |_, _| {
             Ok(true)
-        }).expect("equivalent headers");
+        })?;
         assert_eq!(rows.0.len(), 2);
         assert_eq!(rows.0[0].cand.source, Source::Impl(Def(63)));
         assert_eq!(rows.0[1].cand.source, Source::Impl(Def(64)));
+        Ok(())
     }
 }

@@ -72,7 +72,7 @@ fn transmute_unchecked_checks_as_transmute() {
 
 /// The invalid results are discarded so publication of the final integer cannot catch them.
 #[test]
-fn transmute_checks_aggregate_fields_before_returning() {
+fn transmute_checks_aggregate_fields_before_returning() -> Result<(), crate::ConstError<'static>> {
     let mut w = world_unchecked();
     w.konst("BAD_ARRAY", "u8", "{ let _a = transmute::<[u8; 1], [bool; 1]>([2]); 7 }");
     w.konst("BAD_PAIR", "u8", "{ let _p = transmute_unchecked::<(u8, u8), (bool, u8)>((2, 1)); 7 }");
@@ -82,15 +82,16 @@ fn transmute_checks_aggregate_fields_before_returning() {
     w.build();
 
     for name in ["BAD_ARRAY", "BAD_PAIR"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::InvalidBool { value: 2 });
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }), "{name}");
     }
     assert_eq!(eval_int(&mut w, "FALSE"), Ok(0));
     assert_eq!(eval_int(&mut w, "TRUE"), Ok(1));
-    assert_eq!(w.eval("PAIR").expect("pair").data.allocs[0].bytes.as_slice(), &[1, 42]);
+    assert_eq!(w.eval("PAIR")?.data.allocs[0].bytes.as_slice(), &[1, 42]);
+    Ok(())
 }
 
 #[test]
-fn transmute_skips_padding_but_checks_struct_fields() {
+fn transmute_skips_padding_but_checks_struct_fields() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     w.strukt("Source", &[("a", "u8"), ("b", "u16")]);
     w.strukt("Target", &[("flag", "bool"), ("n", "u16")]);
@@ -101,14 +102,15 @@ fn transmute_skips_padding_but_checks_struct_fields() {
     w.konst("BYTES", "[u8; 4]", "transmute::<Source, [u8; 4]>(Source { a: 1, b: 42 })");
     w.build();
 
-    assert_eq!(&w.eval("PAD").expect("shared padding").data.allocs[0].bytes[..3], &[42, 0, 1]);
-    assert_eq!(w.eval("BAD").expect_err("flag").refusal, Refusal::InvalidBool { value: 2 });
-    assert_eq!(w.eval("SURROGATE").expect_err("char").refusal, Refusal::InvalidChar { value: 0xd800 });
-    assert_eq!(w.eval("BYTES").expect_err("padding became data").refusal, Refusal::Uninit { offset: 3 });
+    assert_eq!(&w.eval("PAD")?.data.allocs[0].bytes[..3], &[42, 0, 1]);
+    assert_eq!(w.eval("BAD").err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }));
+    assert_eq!(w.eval("SURROGATE").err().map(|e| e.refusal), Some(Refusal::InvalidChar { value: 0xd800 }));
+    assert_eq!(w.eval("BYTES").err().map(|e| e.refusal), Some(Refusal::Uninit { offset: 3 }));
+    Ok(())
 }
 
 #[test]
-fn transmute_checks_explicit_tags_and_only_the_active_payload() {
+fn transmute_checks_explicit_tags_and_only_the_active_payload() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     w.enum_("E", Some("u8"), &[("A", &["bool"], Some("5")), ("B", &["u8"], None)]);
     w.konst("BAD_TAG", "E", "transmute::<[u8; 2], E>([0, 1])");
@@ -116,16 +118,17 @@ fn transmute_checks_explicit_tags_and_only_the_active_payload() {
     w.konst("GOOD", "E", "transmute::<[u8; 2], E>([6, 2])");
     w.build();
 
-    assert_eq!(w.eval("BAD_TAG").expect_err("tag").refusal, Refusal::InvalidTag { bits: 0 });
-    assert_eq!(w.eval("BAD_PAYLOAD").expect_err("A").refusal, Refusal::InvalidBool { value: 2 });
-    let disc = w.eval("E_A_DISC").expect("explicit discriminant").key;
-    let good = w.eval("GOOD").expect("B");
+    assert_eq!(w.eval("BAD_TAG").err().map(|e| e.refusal), Some(Refusal::InvalidTag { bits: 0 }));
+    assert_eq!(w.eval("BAD_PAYLOAD").err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }));
+    let disc = w.eval("E_A_DISC")?.key;
+    let good = w.eval("GOOD")?;
     assert_eq!(good.data.allocs[0].bytes.as_slice(), &[6, 2]);
     assert!(good.reads.contains(&disc.0), "B depends on the preceding explicit discriminant");
+    Ok(())
 }
 
 #[test]
-fn niche_tags_select_the_payload_before_validating_it() {
+fn niche_tags_select_the_payload_before_validating_it() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     w.enum_("MaybeFlag", None, &[("Absent", &[], None), ("Flag", &["bool"], None)]);
     w.enum_("MaybeRef", None, &[("Empty", &[], None), ("Borrowed", &["&u8"], None)]);
@@ -136,13 +139,14 @@ fn niche_tags_select_the_payload_before_validating_it() {
     w.build();
 
     assert_eq!(eval_int(&mut w, "ABSENT"), Ok(2));
-    assert_eq!(w.eval("BAD").expect_err("invalid payload").refusal, Refusal::InvalidBool { value: 3 });
+    assert_eq!(w.eval("BAD").err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 3 }));
     assert_eq!(eval_int(&mut w, "EMPTY"), Ok(0));
-    assert_eq!(w.eval("BORROWED").expect("pointer niche").data.allocs[0].relocs.len(), 1);
+    assert_eq!(w.eval("BORROWED")?.data.allocs[0].relocs.len(), 1);
+    Ok(())
 }
 
 #[test]
-fn transmute_checks_pointer_data_and_metadata_separately() {
+fn transmute_checks_pointer_data_and_metadata_separately() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     w.konst("NULL", "&u8", "transmute::<usize, &u8>(0)");
     w.konst("NULL_FN", "fn()", "transmute::<usize, fn()>(0)");
@@ -154,17 +158,18 @@ fn transmute_checks_pointer_data_and_metadata_separately() {
     w.build();
 
     for name in ["NULL", "NULL_FN", "NULL_WIDE"] {
-        assert!(matches!(w.eval(name).expect_err(name).refusal, Refusal::InvalidRange { value: 0, .. }), "{name}");
+        assert!(matches!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidRange { value: 0, .. })), "{name}");
     }
     for name in ["BAD_LEN", "BAD_RAW_LEN"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::PointerAsInt);
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::PointerAsInt), "{name}");
     }
     assert_eq!(eval_int(&mut w, "NULL_RAW"), Ok(0));
-    assert_eq!(w.eval("WIDE").expect("slice").data.allocs[1].bytes.as_slice(), b"ok");
+    assert_eq!(w.eval("WIDE")?.data.allocs[1].bytes.as_slice(), b"ok");
+    Ok(())
 }
 
 #[test]
-fn function_pointers_require_function_provenance() {
+fn function_pointers_require_function_provenance() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     let f = w.plain_fn("f", &[], "()", "{}");
     w.konst("INTEGER", "fn()", "transmute::<usize, fn()>(1)");
@@ -183,18 +188,19 @@ fn function_pointers_require_function_provenance() {
     w.build();
 
     for name in ["INTEGER", "LOAD_INTEGER"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::IntAsPointer);
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::IntAsPointer), "{name}");
     }
     for name in ["DATA", "LOAD_DATA"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal,
-            Refusal::Malformed { what: "a function pointer outside a function allocation" });
+        assert_eq!(w.eval(name).err().map(|e| e.refusal),
+            Some(Refusal::Malformed { what: "a function pointer outside a function allocation" }), "{name}");
     }
-    let record = w.eval("FUNCTION").expect("function item");
+    let record = w.eval("FUNCTION")?;
     assert!(matches!(&record.fns[..], [entry] if entry.instance.item == f));
+    Ok(())
 }
 
 #[test]
-fn mutual_static_field_addresses_need_no_initializer_reads() {
+fn mutual_static_field_addresses_need_no_initializer_reads() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     w.strukt("S", &[("n", "u8"), ("p", "&u8")]);
     let a = w.stat("A", "S", "S { n: 1, p: &B.n }");
@@ -203,16 +209,17 @@ fn mutual_static_field_addresses_need_no_initializer_reads() {
     w.build();
 
     for (name, target) in [("A", b), ("B", a)] {
-        let root = &w.eval(name).expect(name).data.allocs[0];
+        let root = &w.eval(name)?.data.allocs[0];
         assert_eq!(root.relocs[0].target, DataTarget::Static(target));
         assert_eq!(&root.bytes[..8], &8u64.to_le_bytes());
     }
     assert_eq!(w.record_lookups.get(), 0);
-    assert_eq!(w.eval("BAD").expect_err("reinterpreted field").refusal, Refusal::InvalidBool { value: 2 });
+    assert_eq!(w.eval("BAD").err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }));
+    Ok(())
 }
 
 #[test]
-fn reading_an_immutable_static_does_not_force_revalidation_on_reborrow() {
+fn reading_an_immutable_static_does_not_force_revalidation_on_reborrow() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     let big = w.stat("BIG", "[u8; 4096]", "[1u8; 4096]");
     w.konst("BORROW", "&[u8; 4096]", "{ let _x = BIG[0]; &BIG }");
@@ -222,15 +229,16 @@ fn reading_an_immutable_static_does_not_force_revalidation_on_reborrow() {
     w.stat("BUFFER", "Buffer", "Buffer { data: [1u8; 4096], cell: UnsafeCell { value: 0 } }");
     w.konst("RECHECK", "&Buffer", "{ let _x = BUFFER.data[0]; &BUFFER }");
     w.build();
-    let key = w.eval("BIG").expect("publish once").key;
-    assert!(w.eval("BUFFER").expect("interior mutable").data.allocs[0].mutable);
+    let key = w.eval("BIG")?.key;
+    assert!(w.eval("BUFFER")?.data.allocs[0].mutable);
     // Enough for the read and borrow, too little to validate every element again.
     w.limits.steps = 256;
-    let record = w.eval("BORROW").expect("reuse publication validation");
+    let record = w.eval("BORROW")?;
     assert!(record.reads.contains(&key.0));
     assert_eq!(record.data.allocs[0].relocs[0].target, DataTarget::Static(big));
-    assert_eq!(w.eval("RECHECK").expect_err("loaded mutable allocation").refusal,
-        Refusal::StepLimit { limit: 256 });
+    assert_eq!(w.eval("RECHECK").err().map(|e| e.refusal),
+        Some(Refusal::StepLimit { limit: 256 }));
+    Ok(())
 }
 
 #[test]
@@ -245,9 +253,9 @@ fn safe_references_validate_the_referent_even_when_discarded() {
     w.build();
 
     for name in ["BAD", "FIELD"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::InvalidBool { value: 2 });
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }), "{name}");
     }
-    assert_eq!(w.eval("CHAR").expect_err("surrogate").refusal, Refusal::InvalidChar { value: 0xd800 });
+    assert_eq!(w.eval("CHAR").err().map(|e| e.refusal), Some(Refusal::InvalidChar { value: 0xd800 }));
     assert_eq!(eval_int(&mut w, "GOOD"), Ok(7));
     assert_eq!(eval_int(&mut w, "RAW"), Ok(7));
 }
@@ -268,7 +276,7 @@ fn aliases_of_one_address_are_checked_at_each_type_and_length() {
     w.build();
 
     for name in ["TYPES", "LENGTHS"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::InvalidBool { value: 2 });
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }), "{name}");
     }
 }
 
@@ -291,12 +299,12 @@ fn shared_borrows_stop_at_unsafe_cell_but_mutable_borrows_and_values_do_not() {
 
     assert_eq!(eval_int(&mut w, "SHARED"), Ok(7));
     for name in ["SIBLING", "MUT", "BOTH", "DIRECT"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::InvalidBool { value: 2 });
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }), "{name}");
     }
 }
 
 #[test]
-fn wide_references_validate_elements_and_utf8_through_dst_tails() {
+fn wide_references_validate_elements_and_utf8_through_dst_tails() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     w.strukt("Flags", &[("head", "u8"), ("tail", "[bool]")]);
     w.strukt("Text", &[("head", "u8"), ("tail", "str")]);
@@ -311,18 +319,19 @@ fn wide_references_validate_elements_and_utf8_through_dst_tails() {
     w.build();
 
     for name in ["SLICE", "FLAGS", "TUPLE"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::InvalidBool { value: 2 });
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }), "{name}");
     }
     for name in ["TEXT", "UTF8"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::Malformed { what: "invalid UTF-8 in a str" });
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::Malformed { what: "invalid UTF-8 in a str" }), "{name}");
     }
-    assert_eq!(w.eval("PTR").expect_err("pointer").refusal, Refusal::PartialPointer { offset: 0 });
-    assert_eq!(w.eval("UNINIT").expect_err("uninitialized").refusal, Refusal::Uninit { offset: 0 });
-    w.eval("VALID").expect("two-byte UTF-8 sequence");
+    assert_eq!(w.eval("PTR").err().map(|e| e.refusal), Some(Refusal::PartialPointer { offset: 0 }));
+    assert_eq!(w.eval("UNINIT").err().map(|e| e.refusal), Some(Refusal::Uninit { offset: 0 }));
+    w.eval("VALID")?;
+    Ok(())
 }
 
 #[test]
-fn integer_addresses_do_not_make_uninhabited_zero_sized_referents_valid() {
+fn integer_addresses_do_not_make_uninhabited_zero_sized_referents_valid() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     w.konst("NEVER", "&!", "transmute::<usize, &!>(1)");
     w.konst("ONE", "&[!; 1]", "transmute::<usize, &[!; 1]>(1)");
@@ -333,42 +342,45 @@ fn integer_addresses_do_not_make_uninhabited_zero_sized_referents_valid() {
     w.build();
 
     for name in ["NEVER", "ONE", "SLICE"] {
-        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::Unreachable);
+        assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::Unreachable), "{name}");
     }
     for name in ["EMPTY", "ARRAY", "UNIT"] {
-        w.eval(name).expect(name);
+        w.eval(name)?;
     }
+    Ok(())
 }
 
 #[test]
-fn zero_sized_arrays_need_a_valid_element_only_when_nonempty() {
+fn zero_sized_arrays_need_a_valid_element_only_when_nonempty() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     w.konst("EMPTY", "[!; 0]", "transmute::<(), [!; 0]>(())");
     w.konst("ONE", "[!; 1]", "transmute::<(), [!; 1]>(())");
     w.konst("MANY", "[(); 1000000]", "transmute::<(), [(); 1000000]>(())");
     w.build();
 
-    w.eval("EMPTY").expect("no element");
-    assert_eq!(w.eval("ONE").expect_err("uninhabited element").refusal, Refusal::Unreachable);
-    w.eval("MANY").expect("one check for identical zero-sized elements");
+    w.eval("EMPTY")?;
+    assert_eq!(w.eval("ONE").err().map(|e| e.refusal), Some(Refusal::Unreachable));
+    w.eval("MANY")?;
+    Ok(())
 }
 
 /// Copy a whole array through a raw pointer. No transmute or scalar bool load intervenes.
 #[test]
-fn publishing_an_aggregate_checks_the_copied_bytes() {
+fn publishing_an_aggregate_checks_the_copied_bytes() -> Result<(), crate::ConstError<'static>> {
     let mut w = world();
     w.konst("BAD", "[bool; 2]", "{ let a = [1u8, 2]; unsafe { *(&raw const a as *const [bool; 2]) } }");
     w.konst("GOOD", "[bool; 2]", "{ let a = [1u8, 0]; unsafe { *(&raw const a as *const [bool; 2]) } }");
     w.build();
 
-    assert_eq!(w.eval("BAD").expect_err("invalid second element").refusal, Refusal::InvalidBool { value: 2 });
+    assert_eq!(w.eval("BAD").err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }));
     assert_eq!(w.records(), 0, "no record published");
-    assert_eq!(w.eval("GOOD").expect("valid array").data.allocs[0].bytes.as_slice(), &[1, 0]);
+    assert_eq!(w.eval("GOOD")?.data.allocs[0].bytes.as_slice(), &[1, 0]);
+    Ok(())
 }
 
 /// Supply the union kind, recursive field and scalar ranges at the layout seam.
 #[test]
-fn raw_union_bytes_are_unrestricted_but_scalar_wrappers_are_checked() {
+fn raw_union_bytes_are_unrestricted_but_scalar_wrappers_are_checked() -> Result<(), Refusal<'static>> {
     use blaze_ids::ContentId;
     use blaze_own::Alloc;
     use blaze_typeck::{Adt, AdtKind, Fetch, ItemKey, List, PortableTys};
@@ -469,7 +481,7 @@ fn raw_union_bytes_are_unrestricted_but_scalar_wrappers_are_checked() {
     // offset before the load. Supply the bad relocation addend at the record seam.
     let Answer::Done(mut shifted) =
         value_of(&w, &mut layouts, &mut codes, function, List::EMPTY, &mut ground, Limits::DEFAULT, alloc)
-            .expect("function pointer") else { panic!("unexpected dependency") };
+            .map_err(|e| e.refusal)? else { panic!("unexpected dependency") };
     assert!(matches!(shifted.data.allocs[0].relocs[0].target, DataTarget::Fn(_)));
     shifted.data.allocs[0].bytes[0] = 1;
     let facts = Facts { world: w, shifted, raw, nonzero, nonnull, bounded };
@@ -481,7 +493,7 @@ fn raw_union_bytes_are_unrestricted_but_scalar_wrappers_are_checked() {
         }
     };
     for (item, target) in [(cycle, cycle), (left, right), (right, left)] {
-        let result = record(item).expect("address cycle");
+        let result = record(item)?;
         let root = &result.data.allocs[0];
         assert_eq!(root.relocs.len(), 1);
         assert_eq!(root.relocs[0].target, DataTarget::Static(target));
@@ -496,7 +508,8 @@ fn raw_union_bytes_are_unrestricted_but_scalar_wrappers_are_checked() {
     assert_eq!(eval(good), Ok(1));
     assert!(matches!(eval(bad), Err(Refusal::InvalidRange { value: 0, .. })));
     assert!(matches!(eval(null), Err(Refusal::InvalidRange { value: 0, .. })));
-    eval(pointer).expect("a relocation is non-null even when its offset is zero");
+    eval(pointer)?;
     assert_eq!(eval(unknown), Err(Refusal::PointerAsInt));
     assert_eq!(eval(past), Err(Refusal::InvalidRange { value: 43, start: 1, end: 42 }));
+    Ok(())
 }

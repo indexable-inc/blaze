@@ -3803,7 +3803,7 @@ fn push_f32_lit(
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{Alloc, Erased};
+    use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 
     use super::{
         CoopBridgeOp, GpuEmitOpts, LowerGpuError, MslTargetVersion, detect_coop_matmul_chain,
@@ -3840,32 +3840,29 @@ mod tests {
     }
 
     #[test]
-    fn scalar_extrema_choose_the_numeric_operand() {
+    fn scalar_extrema_choose_the_numeric_operand() -> Result<(), LowerGpuError> {
         use super::{GpuLang, String, emit_simple_stmt};
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let mut m = AirGpuModule::new();
+            let mut m = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
             let f = (AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE);
             let root = m.create_region(RegionKind::FuncRoot, &[f, f, f]);
             let params = m.region_params(root);
-            let mut out = String::new();
+            let mut out = LinearGuard::new(String::new(), |v| v.drop_with(alloc));
             for (op, expected) in [(BinaryOp::Min, "fmin("), (BinaryOp::Max, "fmax(")] {
                 let kind = NodeKind::Binary { op, lhs: params[0], rhs: params[1] };
-                emit_simple_stmt(&m, &mut out, kind, &[params[2]], 0, GpuLang::Msl)
-                    .expect("Metal scalar extrema");
+                emit_simple_stmt(&m, &mut out, kind, &[params[2]], 0, GpuLang::Msl)?;
                 assert!(out.as_str().contains(expected));
                 out.clear();
-                emit_simple_stmt(&m, &mut out, kind, &[params[2]], 0, GpuLang::Wgsl)
-                    .expect("WGSL scalar extrema");
+                emit_simple_stmt(&m, &mut out, kind, &[params[2]], 0, GpuLang::Wgsl)?;
                 assert!(out.as_str().contains("select(select("));
                 assert_eq!(out.as_str().matches("& 0x7fffffffu) > 0x7f800000u").count(), 2);
                 out.clear();
             }
-            out.free();
-            m.free();
         }
         assert_eq!(counting.live(), 0);
+        Ok(())
     }
 
     #[test]
@@ -3892,17 +3889,16 @@ mod tests {
     }
 
     #[test]
-    fn barriers_order_shared_and_storage_memory() {
+    fn barriers_order_shared_and_storage_memory() -> Result<(), LowerGpuError> {
         use super::{BarrierScope, GpuLang, String, ValId, emit_simple_stmt};
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let m = AirGpuModule::new();
-            let mut out = String::new();
+            let m = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+            let mut out = LinearGuard::new(String::new(), |v| v.drop_with(alloc));
             for scope in [BarrierScope::Workgroup, BarrierScope::Subgroup] {
                 let barrier = NodeKind::Barrier { state: ValId(0), scope };
-                emit_simple_stmt(&m, &mut out, barrier, &[ValId(1)], 0, GpuLang::Msl)
-                    .expect("Metal barrier");
+                emit_simple_stmt(&m, &mut out, barrier, &[ValId(1)], 0, GpuLang::Msl)?;
             }
             assert_eq!(out.as_str(), concat!(
                 "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n",
@@ -3910,42 +3906,37 @@ mod tests {
             ));
             out.clear();
             let barrier = NodeKind::Barrier { state: ValId(0), scope: BarrierScope::Workgroup };
-            emit_simple_stmt(&m, &mut out, barrier, &[ValId(1)], 0, GpuLang::Wgsl)
-                .expect("WGSL barrier");
+            emit_simple_stmt(&m, &mut out, barrier, &[ValId(1)], 0, GpuLang::Wgsl)?;
             assert_eq!(out.as_str(), "workgroupBarrier();\nstorageBarrier();\n");
-            out.free();
-            m.free();
         }
         assert_eq!(counting.live(), 0);
+        Ok(())
     }
 
     #[test]
-    fn shader_constants_preserve_special_bits_and_signed_bounds() {
+    fn shader_constants_preserve_special_bits_and_signed_bounds() -> Result<(), LowerGpuError> {
         use super::{GpuLang, String, ValId, emit_simple_stmt};
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let m = AirGpuModule::new();
-            let mut out = String::new();
+            let m = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+            let mut out = LinearGuard::new(String::new(), |v| v.drop_with(alloc));
             for (bits, metal, wgsl) in [
                 (0x7fc0_0001, "as_type<float>(2143289345u)", "let v0_bits = 2143289345u;"),
                 (0x7f80_0000, "as_type<float>(2139095040u)", "let v0_bits = 2139095040u;"),
                 (0xff80_0000, "as_type<float>(4286578688u)", "let v0_bits = 4286578688u;"),
             ] {
                 let kind = NodeKind::ConstF32(bits);
-                emit_simple_stmt(&m, &mut out, kind, &[ValId(0)], 0, GpuLang::Msl)
-                    .expect("Metal special value");
+                emit_simple_stmt(&m, &mut out, kind, &[ValId(0)], 0, GpuLang::Msl)?;
                 assert!(out.as_str().contains(metal));
                 out.clear();
-                emit_simple_stmt(&m, &mut out, kind, &[ValId(0)], 0, GpuLang::Wgsl)
-                    .expect("WGSL special value");
+                emit_simple_stmt(&m, &mut out, kind, &[ValId(0)], 0, GpuLang::Wgsl)?;
                 assert!(out.as_str().contains(wgsl));
                 assert!(out.as_str().contains("bitcast<f32>(v0_bits)"));
                 out.clear();
             }
             for bits in [f32::MAX.to_bits(), f32::MIN.to_bits()] {
-                emit_simple_stmt(&m, &mut out, NodeKind::ConstF32(bits), &[ValId(0)], 0, GpuLang::Wgsl)
-                    .expect("WGSL finite limit");
+                emit_simple_stmt(&m, &mut out, NodeKind::ConstF32(bits), &[ValId(0)], 0, GpuLang::Wgsl)?;
                 let literal = if bits == f32::MAX.to_bits() {
                     "bitcast<f32>(2139095039u)"
                 } else {
@@ -3954,25 +3945,22 @@ mod tests {
                 assert!(out.as_str().contains(literal));
                 out.clear();
             }
-            emit_simple_stmt(&m, &mut out, NodeKind::ConstI32(i32::MIN), &[ValId(0)], 0, GpuLang::Wgsl)
-                .expect("WGSL i32 minimum");
+            emit_simple_stmt(&m, &mut out, NodeKind::ConstI32(i32::MIN), &[ValId(0)], 0, GpuLang::Wgsl)?;
             assert!(out.as_str().contains("(-2147483647i - 1i)"));
             out.clear();
-            emit_simple_stmt(&m, &mut out, NodeKind::ConstI64(i64::MIN), &[ValId(0)], 0, GpuLang::Msl)
-                .expect("MSL i64 minimum");
+            emit_simple_stmt(&m, &mut out, NodeKind::ConstI64(i64::MIN), &[ValId(0)], 0, GpuLang::Msl)?;
             assert!(out.as_str().contains("(-9223372036854775807l - 1l)"));
-            out.free();
-            m.free();
         }
         assert_eq!(counting.live(), 0);
+        Ok(())
     }
 
     #[test]
-    fn signed_shifts_preserve_arithmetic_right_shift_and_bound_metal_counts() {
+    fn signed_shifts_preserve_arithmetic_right_shift_and_bound_metal_counts() -> Result<(), LowerGpuError> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let mut m = AirGpuModule::new();
+            let mut m = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
             let spec = (AirGpuTy::I32, Uniformity::Uniform, EffectMask::PURE);
             let root = m.create_region(RegionKind::FuncRoot, &[spec, spec]);
             let lhs = m.region_params(root)[0];
@@ -3982,25 +3970,22 @@ mod tests {
                 let node = m.push_node(
                     kind, EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[spec],
                 );
-                let mut out = super::String::new();
-                super::emit_simple_stmt(&m, &mut out, kind, m.node_outputs(node), 0, super::GpuLang::Wgsl)
-                    .expect("signed shift");
+                let mut out = LinearGuard::new(super::String::new(), |v| v.drop_with(alloc));
+                super::emit_simple_stmt(&m, &mut out, kind, m.node_outputs(node), 0, super::GpuLang::Wgsl)?;
                 let expr = if op == BinaryOp::Shl { "(v0 << u32(v1))" } else { "(v0 >> u32(v1))" };
                 assert!(out.as_str().contains(expr));
                 out.clear();
-                super::emit_simple_stmt(&m, &mut out, kind, m.node_outputs(node), 0, super::GpuLang::Msl)
-                    .expect("Metal signed shift");
+                super::emit_simple_stmt(&m, &mut out, kind, m.node_outputs(node), 0, super::GpuLang::Msl)?;
                 let expr = if op == BinaryOp::Shl {
                     "(uint(v0) << (uint(v1) & 31u))"
                 } else {
                     "(v0 >> (uint(v1) & 31u))"
                 };
                 assert!(out.as_str().contains(expr));
-                out.free();
             }
-            m.free();
         }
         assert_eq!(counting.live(), 0);
+        Ok(())
     }
 
     fn build_chained_tile_matmul(
@@ -4170,24 +4155,23 @@ mod tests {
     }
 
     #[test]
-    fn air_chained_matmul_lowers_to_msl41_direct_coop_tensor_without_threadgroup_spills() {
+    fn air_chained_matmul_lowers_to_msl41_direct_coop_tensor_without_threadgroup_spills() -> Result<(), &'static str> {
         let alloc_raw = Counting::new(TestHeap);
         let erased = Erased::new(&alloc_raw);
         with alloc = erased.handle() {
 
             // 1. Matmul -> ReLU -> Matmul chained AIR pipeline.
-            let m_relu = build_chained_tile_matmul(false);
-            let ver_relu = verify_module(&m_relu).expect("chained Tile AIR verifies");
+            let m_relu = LinearGuard::new(build_chained_tile_matmul(false), |v| v.drop_with(alloc));
+            let ver_relu = verify_module(&m_relu).map_err(|e| e.describe())?;
             let chain = detect_coop_matmul_chain(&m_relu, 0)
-                .expect("chained Tile matmul-bridge-matmul pipeline detected");
+                .ok_or("missing chained Tile matmul-bridge-matmul pipeline")?;
             assert_eq!(chain.stage_count, 2);
             assert!(chain.stages()[0].bridge_after == CoopBridgeOp::Relu);
 
             let opts41 = GpuEmitOpts::new().with_msl_version(MslTargetVersion::V4_1);
-            let msl_direct = emit_msl41_coop_chain(&m_relu, &ver_relu, 0, opts41)
-                .expect("direct MSL 4.1 coop chain emit succeeds");
-            let msl_via_emit = emit_msl(&m_relu, &ver_relu, 0, opts41)
-                .expect("emit_msl dispatches Metal 4.1 coop chain");
+            let msl_direct = LinearGuard::new(emit_msl41_coop_chain(&m_relu, &ver_relu, 0, opts41)
+                .map_err(|e| e.describe())?, |v| v.drop_with(alloc));
+            let msl_via_emit = emit_msl(&m_relu, &ver_relu, 0, opts41).map_err(|e| e.describe())?;
             assert_eq!(msl_direct.as_str(), msl_via_emit.as_str());
 
             let s = msl_via_emit.as_str();
@@ -4221,13 +4205,11 @@ mod tests {
                 }
             }
 
-            msl_direct.free();
             msl_via_emit.free();
-            m_relu.free();
 
             // A pointwise scaled exponential has no normalization or row reduction.
-            let m_attn = build_chained_tile_matmul(true);
-            let ver_attn = verify_module(&m_attn).expect("scaled exponential verifies");
+            let m_attn = LinearGuard::new(build_chained_tile_matmul(true), |v| v.drop_with(alloc));
+            let ver_attn = verify_module(&m_attn).map_err(|e| e.describe())?;
             assert!(detect_coop_matmul_chain(&m_attn, 0).is_none());
             match emit_msl41_coop_chain(&m_attn, &ver_attn, 0, opts41) {
                 Err(LowerGpuError::UnsupportedMslCoopChain { .. }) => {}
@@ -4237,8 +4219,8 @@ mod tests {
                 }
                 Err(other) => panic!("unexpected error: {other:?}"),
             }
-            m_attn.free();
         }
         assert_eq!(alloc_raw.live(), 0, "zero leaks");
+        Ok(())
     }
 }

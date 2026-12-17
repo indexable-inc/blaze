@@ -1417,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn projection_candidates_are_selected_after_matching_self() {
+    fn projection_candidates_are_selected_after_matching_self() -> crate::testing::parse::Parsed<()> {
         let text = "
 case unrelated_env = alias.rs assemble_normalizes_to
 params T
@@ -1440,26 +1440,30 @@ goal <u32 as Example>::A == bool => yes
 goal <u32 as Example>::A == u8 => no
 ";
         let mut report = Report::default();
-        run_text("alias.rs", &parse_file(PRELUDE).unwrap(), text, &|_| true, &mut report).unwrap();
+        run_text("alias.rs", &parse_file(PRELUDE)?, text, &|_| true, &mut report)?;
         assert_eq!(report.passed, 6, "{:?}", report.failures);
+        Ok(())
     }
 
     #[test]
-    fn object_projection_cannot_hide_a_competing_impl() {
+    fn object_projection_cannot_hide_a_competing_impl() -> Result<(), SolveError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut resps = crate::canon::Responses::new_in(alloc);
-        let resp = resps.no_constraints(0, Certainty::Yes, Via::None).unwrap();
+        let resp = resps.no_constraints(0, Certainty::Yes, Via::None)?;
         let mut m = Merger { resps: &mut resps, vars: 0, bail: None };
         let rows = [
             Done { cand: cand(Source::Builtin(BuiltinSource::Object), Rule::Object(0), Ty(1)), resp },
             Done { cand: cand(Source::Impl(Def(1)), Rule::Impl, Ty(1)), resp },
         ];
-        let answer = merge_normalizes_to(&mut m, &rows).unwrap().unwrap();
+        let Some(answer) = merge_normalizes_to(&mut m, &rows)? else {
+            panic!("competing candidates must produce an ambiguous response");
+        };
         assert_eq!(m.certainty(answer), Certainty::Ambiguous);
+        Ok(())
     }
 
     #[test]
-    fn revealing_a_shared_dag_visits_each_constructor_pair_once() {
+    fn revealing_a_shared_dag_visits_each_constructor_pair_once() -> Result<(), SolveError> {
         use crate::assembly::{EnvId, Goal, Langs};
         use crate::facts::Ask;
         use crate::readlog::ReadLog;
@@ -1467,19 +1471,22 @@ goal <u32 as Example>::A == u8 => no
         use crate::testing::world::World;
 
         let alloc = blaze_own::testing::heap().alloc();
-        let world = World::build(&[]).unwrap();
+        let world = match World::build(&[]) {
+            Ok(value) => value,
+            Err(error) => panic!("{error}"),
+        };
         let mut tys = TestTys::new();
-        let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Opaque, Def(1), List::EMPTY)).unwrap();
-        let leaf = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Opaque, Def(2), List::EMPTY)).unwrap();
-        let fields = tys.mk_list(&[leaf]).unwrap();
+        let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Opaque, Def(1), List::EMPTY))?;
+        let leaf = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Opaque, Def(2), List::EMPTY))?;
+        let fields = tys.mk_list(&[leaf])?;
         // Record defaults are deliberately irrelevant to structural equality.
-        let mut term = tys.mk(TyKind::Record(7, 1, fields)).unwrap();
-        let mut value = tys.mk(TyKind::Record(7, 2, fields)).unwrap();
+        let mut term = tys.mk(TyKind::Record(7, 1, fields))?;
+        let mut value = tys.mk(TyKind::Record(7, 2, fields))?;
         for _ in 0..20 {
-            let a = tys.mk_list(&[term, term]).unwrap();
-            let b = tys.mk_list(&[value, value]).unwrap();
-            term = tys.mk(TyKind::Tuple(a)).unwrap();
-            value = tys.mk(TyKind::Tuple(b)).unwrap();
+            let a = tys.mk_list(&[term, term])?;
+            let b = tys.mk_list(&[value, value])?;
+            term = tys.mk(TyKind::Tuple(a))?;
+            value = tys.mk(TyKind::Tuple(b))?;
         }
         let mut added = guard(CapVec::new(), alloc);
         let mut cx = Cx {
@@ -1490,5 +1497,6 @@ goal <u32 as Example>::A == u8 => no
             goal: Goal { env: EnvId(0), pred: Pred::Projection { alias, term }, bound: 0 },
         };
         assert_eq!(eq_revealing(&mut cx, term, alias, value), Ok(true));
+        Ok(())
     }
 }

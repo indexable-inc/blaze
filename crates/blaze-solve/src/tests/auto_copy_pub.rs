@@ -1,7 +1,7 @@
 //! Automatic `Copy` / `Clone` for Blaze-edition transparent all-`pub` no-`Drop` structs
 //! (`AdtFlags::AUTO_COPY_PUB`, builtin.rs `step_copy_clone`).
 
-use crate::testing::parse::parse_file;
+use crate::testing::parse::{Parsed, parse_file};
 use crate::testing::run::{PRELUDE, Report, run_text};
 
 const CASES: &str = r#"
@@ -218,22 +218,23 @@ goal HetEq: PartialEq<HetEq> => yes
 "#;
 
 #[test]
-fn auto_copy_pub_solver_cases() {
-    let prelude = parse_file(PRELUDE).expect("prelude parses");
+fn auto_copy_pub_solver_cases() -> Parsed<()> {
+    let prelude = parse_file(PRELUDE)?;
     let mut report = Report::default();
-    run_text("auto_copy_pub", &prelude, CASES, &|_| true, &mut report).expect("auto_copy_pub cases parse");
+    run_text("auto_copy_pub", &prelude, CASES, &|_| true, &mut report)?;
     assert_eq!(report.cases, 7, "expected 7 cases");
     assert!(report.failures.is_empty(), "failures: {:#?}", report.failures);
+    Ok(())
 }
 
 #[test]
-fn auto_structural_pub_solver_cases() {
-    let prelude = parse_file(PRELUDE).expect("prelude parses");
+fn auto_structural_pub_solver_cases() -> Parsed<()> {
+    let prelude = parse_file(PRELUDE)?;
     let mut report = Report::default();
-    run_text("auto_structural_pub", &prelude, STRUCTURAL_CASES, &|_| true, &mut report)
-        .expect("auto_structural_pub cases parse");
+    run_text("auto_structural_pub", &prelude, STRUCTURAL_CASES, &|_| true, &mut report)?;
     assert_eq!(report.cases, 6, "expected 6 cases");
     assert!(report.failures.is_empty(), "failures: {:#?}", report.failures);
+    Ok(())
 }
 
 #[test]
@@ -250,9 +251,15 @@ fn structural_defaults_require_their_lang_items() -> Result<(), crate::Stop> {
         ("lang(blaze_debug) trait Debug\nauto_structural_pub struct Unit", "Debug"),
         ("lang(sized) trait Sized\nlang(blaze_eq) trait Eq\nauto_structural_pub struct Unit", "Eq"),
     ] {
-        let file = parse_file(declarations).expect("structural declarations");
+        let file = match parse_file(declarations) {
+            Ok(file) => file,
+            Err(e) => panic!("structural declarations: {e}"),
+        };
         let decls: alloc::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
-        let world = World::build(&decls).expect("structural world");
+        let world = match World::build(&decls) {
+            Ok(world) => world,
+            Err(e) => panic!("structural world: {e}"),
+        };
         let alloc = blaze_own::testing::heap().alloc();
         let mut solver = Solver::new_in(alloc);
         let mut tys = TestTys::new();
@@ -269,7 +276,7 @@ fn structural_defaults_require_their_lang_items() -> Result<(), crate::Stop> {
 }
 
 #[test]
-fn builtin_lifetimes_and_dyn_upcasts() {
+fn builtin_lifetimes_and_dyn_upcasts() -> Parsed<()> {
     let cases = r#"
 case unsize_preserves_prefix = builtin.rs::step_struct_unsize
 auto_copy_pub struct Borrowed<A, T: ?Sized>(&'a A, T)
@@ -288,15 +295,16 @@ dyn_undecided trait Pending
 trait Derived: Pending
 goal dyn Derived: Unsize<dyn Pending> => dyn_undecided
 "#;
-    let prelude = parse_file(PRELUDE).expect("prelude parses");
+    let prelude = parse_file(PRELUDE)?;
     let mut report = Report::default();
-    run_text("builtin_lifetimes", &prelude, cases, &|_| true, &mut report).expect("cases parse");
+    run_text("builtin_lifetimes", &prelude, cases, &|_| true, &mut report)?;
     assert_eq!(report.cases, 3);
     assert!(report.failures.is_empty(), "{:#?}", report.failures);
+    Ok(())
 }
 
 #[test]
-fn auto_summary_rejects_late_lifetimes() {
+fn auto_summary_rejects_late_lifetimes() -> Parsed<()> {
     // The third type argument is Rc<u8>. Treating slot two as the third type
     // would prove Send for u8 instead, both directly and inside Wrapper.
     let cases = r#"
@@ -307,11 +315,12 @@ goal Last<u8, 'static, u8, Rc<u8>>: Send => no
 case late_nested = auto_summary.rs::walk_field
 goal Wrapper<Rc<u8>>: Send => no
 "#;
-    let prelude = parse_file(PRELUDE).expect("prelude parses");
+    let prelude = parse_file(PRELUDE)?;
     let mut report = Report::default();
-    run_text("late_lifetime", &prelude, cases, &|_| true, &mut report).expect("cases parse");
+    run_text("late_lifetime", &prelude, cases, &|_| true, &mut report)?;
     assert_eq!(report.failures.len(), 2, "{:#?}", report.failures);
     for failure in report.failures {
         assert!(failure.contains("stop Error(Malformed("), "{failure}");
     }
+    Ok(())
 }

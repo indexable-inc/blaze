@@ -926,15 +926,15 @@ pub fn permitted<F: Facts>(ask: &Ask<'_, F>, reads: &mut impl Log, a: Def, b: De
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::parse::parse_file;
+    use crate::testing::parse::{Parsed, parse_file};
     use crate::testing::run::{PRELUDE, Report, run_text};
 
     #[test]
-    fn orphan_walk_reserves_arguments_before_reading_them() {
+    fn orphan_walk_reserves_arguments_before_reading_them() -> Parsed<()> {
         use super::*;
         let alloc = blaze_own::testing::heap().alloc();
         let tys = crate::testing::tys::TestTys::new();
-        let world = crate::testing::world::World::build(&[]).expect("empty world");
+        let world = crate::testing::world::World::build(&[])?;
         let mut reads: Vec<Read, Alloc<'_>> = Vec::new_in(alloc);
         let mut stack = guard(cap::Vec::new(), alloc);
         with alloc = alloc { stack.0.push(Ty::NONE); }
@@ -943,6 +943,7 @@ mod tests {
         let result = orphan_walk(&tys, &Ask::new(&world), &mut reads, &mut stack, &mut work, Ty::NONE, args, InCrate::Local);
         assert_eq!(result, Err(Stop::Error(SolveError::Limit(Limit::Walk))));
         assert_eq!(stack.0.as_slice(), &[Ty::NONE]);
+        Ok(())
     }
 
     #[test]
@@ -991,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn associated_const_parameters_are_scoped_to_the_item() {
+    fn associated_const_parameters_are_scoped_to_the_item() -> Result<(), crate::error::SolveError> {
         use super::*;
         let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = Scratch::new_in(alloc);
@@ -1008,9 +1009,10 @@ mod tests {
             portable: Portable { nodes: &[TyKind::Param(0), TyKind::ConstParam(1)], lists: &[Ty(0)] },
             digest: 0,
         };
-        assert_eq!(impl_params(&mut scratch, &h, alloc).unwrap().1.0.as_slice(), &[false]);
+        assert_eq!(impl_params(&mut scratch, &h, alloc)?.1.0.as_slice(), &[false]);
         let bad = ImplHeader { assoc: &[crate::facts::ImplAssoc { own_generics: 0, ..item }], ..h };
         assert!(matches!(impl_params(&mut scratch, &bad, alloc), Err(SolveError::Malformed(Malformed::Param { .. }))));
+        Ok(())
     }
 
     #[test]
@@ -1046,9 +1048,9 @@ mod tests {
     }
 
     #[test]
-    fn foreign_auto_traits_need_a_nominal_owner_and_cannot_be_scoped() {
+    fn foreign_auto_traits_need_a_nominal_owner_and_cannot_be_scoped() -> Parsed<()> {
         let mut report = Report::default();
-        let prelude = parse_file(PRELUDE).expect("prelude");
+        let prelude = parse_file(PRELUDE)?;
         let text = "case auto_orphan = coherence.rs orphan_check
 extern auto trait ForeignAuto
 struct Local
@@ -1060,14 +1062,15 @@ orphan @nominal => ok
 orphan @reference => not_local
 orphan @boxed => not_local
 orphan @scoped => coherent_not_scopable";
-        run_text("coherence", &prelude, text, &|_| true, &mut report).expect("auto trait case");
+        run_text("coherence", &prelude, text, &|_| true, &mut report)?;
         assert_eq!(report.passed, 4, "{:?}", report.failures);
+        Ok(())
     }
 
     #[test]
-    fn negative_bounds_do_not_require_positive_supertraits() {
+    fn negative_bounds_do_not_require_positive_supertraits() -> Parsed<()> {
         let mut report = Report::default();
-        let prelude = parse_file(PRELUDE).expect("prelude");
+        let prelude = parse_file(PRELUDE)?;
         let text = "case negative_super = coherence.rs step
 mode coherence
 extern fundamental trait Absent
@@ -1076,8 +1079,9 @@ extern trait Other: !Sub
 goal u8: Sub => no
 goal u8: !Sub => maybe
 goal u8: Other => maybe";
-        run_text("coherence", &prelude, text, &|_| true, &mut report).expect("negative case");
+        run_text("coherence", &prelude, text, &|_| true, &mut report)?;
         assert_eq!(report.passed, 3, "{:?}", report.failures);
+        Ok(())
     }
 
     #[test]

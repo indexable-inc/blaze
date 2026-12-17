@@ -101,7 +101,9 @@ mod tests {
             assert_eq!(super::features(darwin, alias), super::features(darwin, cpu), "{alias}");
         }
         assert!(super::features(darwin, "apple-m4").is_ok_and(|set| set.contains(&"sme")));
-        let error = super::features(darwin, "apple-m99").unwrap_err();
+        let Err(error) = super::features(darwin, "apple-m99") else {
+            panic!("apple-m99 should be unknown");
+        };
         let unknown = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "{error}");
         assert!(unknown.contains("apple-m99") && unknown.contains(darwin), "{unknown}");
         assert!(super::table::TARGETS.windows(2).all(|pair| matches!(pair, [a, b] if a.0 < b.0)));

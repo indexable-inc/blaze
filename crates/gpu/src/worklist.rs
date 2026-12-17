@@ -517,25 +517,26 @@ pub fn flash_attention_f32(
 }
 
 #[test]
-fn infinite_scores_agree_across_tile_boundaries() {
+fn infinite_scores_agree_across_tile_boundaries() -> Result<(), AttentionError> {
     let inf = f32::INFINITY;
     let keys = [-inf, 0.0, inf];
     let values = [f32::NAN, inf, 5.0];
     let mut out = [0.0];
-    naive_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false).unwrap();
+    naive_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false)?;
     assert_eq!(out, [5.0]);
     for bc in 1..=3 {
-        flash_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false, bc).unwrap();
+        flash_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false, bc)?;
         assert_eq!(out, [5.0]);
     }
     for (keys, expected) in [([-inf, 1.0, -inf], 4.0), ([inf, 0.0, inf], 3.0), ([-inf; 3], 0.0)] {
         let values = [1.0, 4.0, 5.0];
         let mut out = [0.0];
-        naive_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false).unwrap();
+        naive_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false)?;
         assert_eq!(out, [expected]);
         for bc in 1..=3 {
-            flash_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false, bc).unwrap();
+            flash_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false, bc)?;
             assert_eq!(out, [expected]);
         }
     }
+    Ok(())
 }

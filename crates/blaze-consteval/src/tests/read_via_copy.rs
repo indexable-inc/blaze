@@ -15,36 +15,37 @@ use super::{eval_int, world};
 use crate::{Intrinsic, Refusal};
 
 #[test]
-fn relocations_follow_the_target_pointer_width() {
+fn relocations_follow_the_target_pointer_width() -> Result<(), Refusal<'static>> {
     use crate::mem::{Memory, Origin, Pointer, Scalar};
     let mut mem = Memory::new_in(8, blaze_own::testing::heap().alloc());
     mem.ptr_bytes = 4;
-    let id = mem.allocate(8, 2, true, Origin::Local).unwrap();
+    let id = mem.allocate(8, 2, true, Origin::Local)?;
     let p = Pointer { alloc: id, offset: 0 };
     let ptr = Scalar::Ptr(p.at(7));
-    mem.write(p, 4, ptr).unwrap();
-    mem.write(p.at(2), 0, Scalar::Int(0)).unwrap();
-    mem.copy(p, p.at(4), 4).unwrap();
+    mem.write(p, 4, ptr)?;
+    mem.write(p.at(2), 0, Scalar::Int(0))?;
+    mem.copy(p, p.at(4), 4)?;
     assert_eq!(mem.read(p, 4), Ok(ptr));
     assert_eq!(mem.read(p.at(4), 4), Ok(ptr));
     assert_eq!(mem.read(p, 8), Err(Refusal::PartialPointer { offset: 0 }));
-    mem.memset(p.at(3), 1, 0).unwrap();
+    mem.memset(p.at(3), 1, 0)?;
     assert_eq!(mem.read(p, 1), Err(Refusal::Uninit { offset: 0 }));
     assert_eq!(mem.read(p.at(4), 4), Ok(ptr));
-    mem.fill(id, &[0; 8], &[(0, id), (4, id)]).unwrap();
+    mem.fill(id, &[0; 8], &[(0, id), (4, id)])?;
     assert_eq!(mem.read(p.at(4), 4), Ok(Scalar::Ptr(p)));
+    Ok(())
 }
 
 #[test]
-fn empty_memory_ranges_require_live_in_bounds_endpoints() {
+fn empty_memory_ranges_require_live_in_bounds_endpoints() -> Result<(), Refusal<'static>> {
     use crate::mem::{Memory, Origin, Pointer};
     let mut mem = Memory::new_in(8, blaze_own::testing::heap().alloc());
-    let id = mem.allocate(8, 3, true, Origin::Local).unwrap();
+    let id = mem.allocate(8, 3, true, Origin::Local)?;
     let p = Pointer { alloc: id, offset: 0 };
     let end = p.at(8);
-    mem.copy(end, end, 0).unwrap();
-    mem.memset(end, 0, 0).unwrap();
-    mem.deinit(end, 0).unwrap();
+    mem.copy(end, end, 0)?;
+    mem.memset(end, 0, 0)?;
+    mem.deinit(end, 0)?;
     let beyond = end.at(1);
     let oob = || Refusal::OutOfBounds { offset: 9, size: 0, len: 8 };
     assert_eq!(mem.copy(beyond, p, 0), Err(oob()));
@@ -55,6 +56,7 @@ fn empty_memory_ranges_require_live_in_bounds_endpoints() {
     assert_eq!(mem.copy(p, p, 0), Err(Refusal::Dangling));
     assert_eq!(mem.memset(p, 0, 0), Err(Refusal::Dangling));
     assert_eq!(mem.deinit(p, 0), Err(Refusal::Dangling));
+    Ok(())
 }
 
 /// The suite's world with `read_via_copy<T>(ptr: *const T) -> T` declared.
@@ -117,16 +119,17 @@ fn read_via_copy_refuses_ub() {
     w.konst("EMPTY_ENUM", "u32", "{ let _n = unsafe { read_via_copy::<Never>(1usize as *const Never) }; 1 }");
     w.build();
 
-    assert_eq!(w.eval("NULL_U32").expect_err("NULL_U32").refusal, Refusal::IntAsPointer);
-    assert_eq!(w.eval("NULL_ZST").expect_err("NULL_ZST").refusal, Refusal::IntAsPointer);
-    assert_eq!(w.eval("DANGLE").expect_err("DANGLE").refusal, Refusal::Dangling);
-    assert_eq!(w.eval("OOB").expect_err("OOB").refusal, Refusal::OutOfBounds { offset: 0, size: 4, len: 1 });
-    assert_eq!(w.eval("UNINIT").expect_err("UNINIT").refusal, Refusal::Uninit { offset: 0 });
-    assert!(matches!(w.eval("DEREF_ARRAY").expect_err("discarded dereference").refusal, Refusal::Uninit { .. }));
-    assert!(matches!(w.eval("UNINIT_ARRAY").expect_err("discarded array").refusal, Refusal::Uninit { .. }));
-    assert_eq!(w.eval("BAD_BOOL").expect_err("BAD_BOOL").refusal, Refusal::InvalidBool { value: 2 });
-    assert_eq!(w.eval("BAD_REF").expect_err("discarded reference").refusal, Refusal::InvalidBool { value: 2 });
-    assert_eq!(w.eval("EMPTY_ENUM").expect_err("discarded empty enum").refusal, Refusal::Unreachable);
+    let mut refusal = |name: &str| w.eval(name).err().map(|e| e.refusal);
+    assert_eq!(refusal("NULL_U32"), Some(Refusal::IntAsPointer));
+    assert_eq!(refusal("NULL_ZST"), Some(Refusal::IntAsPointer));
+    assert_eq!(refusal("DANGLE"), Some(Refusal::Dangling));
+    assert_eq!(refusal("OOB"), Some(Refusal::OutOfBounds { offset: 0, size: 4, len: 1 }));
+    assert_eq!(refusal("UNINIT"), Some(Refusal::Uninit { offset: 0 }));
+    assert!(matches!(refusal("DEREF_ARRAY"), Some(Refusal::Uninit { .. })));
+    assert!(matches!(refusal("UNINIT_ARRAY"), Some(Refusal::Uninit { .. })));
+    assert_eq!(refusal("BAD_BOOL"), Some(Refusal::InvalidBool { value: 2 }));
+    assert_eq!(refusal("BAD_REF"), Some(Refusal::InvalidBool { value: 2 }));
+    assert_eq!(refusal("EMPTY_ENUM"), Some(Refusal::Unreachable));
 }
 
 #[test]
@@ -158,11 +161,11 @@ fn typed_access_checks_both_base_and_offset_even_for_zero_bytes() {
     w.konst("BYTES", "u32", "{ let a = [42u8, 0, 0, 0]; let mut b = 0u32; unsafe { copy_nonoverlapping::<u8>(&raw const a[0], &raw mut b as *mut u8, 4); } b }");
     w.build();
     for name in ["BASE", "OFFSET", "LOAD", "STORE", "MOVE", "FILL", "SRC", "DST", "ZREAD", "ZWRITE"] {
-        let why = w.eval(name).expect_err(name).refusal;
-        assert!(matches!(why, Refusal::Misaligned { actual_log2: 0, .. }), "{name}: {why:?}");
+        let why = w.eval(name).err().map(|e| e.refusal);
+        assert!(matches!(why, Some(Refusal::Misaligned { actual_log2: 0, .. })), "{name}: {why:?}");
     }
-    assert_eq!(w.eval("ZDEAD").expect_err("dead allocation").refusal, Refusal::Dangling);
-    w.eval("ZGOOD").expect("aligned zero-sized local");
+    assert_eq!(w.eval("ZDEAD").err().map(|e| e.refusal), Some(Refusal::Dangling));
+    assert_eq!(w.eval("ZGOOD").map(|_| ()), Ok(()));
     assert_eq!(eval_int(&mut w, "BYTES"), Ok(42));
 }
 
@@ -183,8 +186,8 @@ fn packed_field_access_uses_the_wrapper_alignment() {
     }");
     w.build();
     assert_eq!(eval_int(&mut w, "DIRECT"), Ok(42));
-    assert_eq!(w.eval("TYPED").expect_err("typed field pointer").refusal,
-        Refusal::Misaligned { required_log2: 2, actual_log2: 0 });
+    assert_eq!(w.eval("TYPED").err().map(|e| e.refusal),
+        Some(Refusal::Misaligned { required_log2: 2, actual_log2: 0 }));
 }
 
 /// Default-binding-mode destructuring of a reference in a `const fn` parameter or `let`

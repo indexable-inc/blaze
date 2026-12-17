@@ -1483,30 +1483,30 @@ mod tests {
     }
 
     #[test]
-    fn canonical_region_slots_preserve_aliasing_and_sort() {
+    fn canonical_region_slots_preserve_aliasing_and_sort() -> Result<(), SolveError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = TestTys::new();
-        let a = tys.fresh(VarKind::Region).expect("region a");
-        let b = tys.fresh(VarKind::Region).expect("region b");
-        let param = tys.mk(TyKind::ReParam(7)).expect("param");
-        let late = tys.mk_region_param(Some(Def(1)), 7).expect("scoped");
-        let other = tys.mk_region_param(Some(Def(2)), 7).expect("other scope");
+        let a = tys.fresh(VarKind::Region)?;
+        let b = tys.fresh(VarKind::Region)?;
+        let param = tys.mk(TyKind::ReParam(7))?;
+        let late = tys.mk_region_param(Some(Def(1)), 7)?;
+        let other = tys.mk_region_param(Some(Def(2)), 7)?;
         let mut deferred = Vec::new_in(alloc);
         for rhs in [param, other] {
-            assert!(!tys.unify(late, rhs, crate::tys::Relate::Structural, &mut deferred).expect("rigid"));
+            assert!(!tys.unify(late, rhs, crate::tys::Relate::Structural, &mut deferred)?);
         }
         let mut c = Canon::new_in(alloc);
         let mut words = Vec::new_in(alloc);
         for t in [a, b, a, param, late, other] {
-            c.term(&tys, &mut words, t).expect("term");
+            c.term(&tys, &mut words, t)?;
         }
         assert_eq!(c.orig.as_slice(), &[a, b]);
         let mut d = Decode::new_in(alloc);
-        assert!(d.run(&mut tys, &words).expect("decode").is_none());
+        assert!(d.run(&mut tys, &words)?.is_none());
         assert_eq!(d.take_ty(), Some(other));
         assert_eq!(d.take_ty(), Some(late));
         assert_eq!(d.take_ty(), Some(param));
-        let last = d.take_ty().expect("repeat");
+        let last = d.take_ty().ok_or_else(|| bad_word(words.len()))?;
         assert_ne!(d.take_ty(), Some(last));
         assert_eq!(d.take_ty(), Some(last));
         assert!(matches!(tys.kind(last), TyKind::Infer(v) if v.kind == VarKind::Region));
@@ -1517,71 +1517,75 @@ mod tests {
         assert!(d.run(&mut tys, &[T_RE_PLACEHOLDER, u32::MAX, 0]).is_err());
         with alloc = alloc { d.stacks.slots.extend_from_slice(&[a, b]); }
         assert!(d.run(&mut tys, &[T_CANON, 1, var_kind_word(VarKind::Region)]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn an_integer_restriction_is_not_an_identity_response() {
+    fn an_integer_restriction_is_not_an_identity_response() -> Result<(), SolveError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = TestTys::new();
-        let x = tys.fresh(VarKind::Ty).expect("x");
-        let int = tys.fresh(VarKind::Int).expect("int");
+        let x = tys.fresh(VarKind::Ty)?;
+        let int = tys.fresh(VarKind::Int)?;
         let mut deferred = Vec::new_in(alloc);
-        assert!(tys.unify(x, int, Relate::Structural, &mut deferred).expect("bind"));
+        assert!(tys.unify(x, int, Relate::Structural, &mut deferred)?);
         let mut responses = Responses::new_in(alloc);
         let mut c = Canon::new_in(alloc);
         let mut tmp = Vec::new_in(alloc);
-        let r = responses.make_for_input(&tys, &mut c, &mut tmp, &[x], &[], Certainty::Yes, Via::None, 0).expect("response");
+        let r = responses.make_for_input(&tys, &mut c, &mut tmp, &[x], &[], Certainty::Yes, Via::None, 0)?;
         assert!(!responses.is_identity(r));
         assert!(!responses.vars_identity(r));
-        let y = tys.fresh(VarKind::Ty).expect("y");
+        let y = tys.fresh(VarKind::Ty)?;
         let mut d = Decode::new_in(alloc);
         let mut goals = guard(cap::Vec::new(), alloc);
         let result = with alloc = alloc { responses.apply(&mut tys, &mut d, &mut deferred, r, &[y], &mut goals.0) };
-        assert!(result.expect("apply"));
+        assert!(result?);
         assert!(matches!(tys.kind(tys.shallow_resolve(y)), TyKind::Infer(v) if v.kind == VarKind::Int));
+        Ok(())
     }
 
     #[test]
-    fn local_placeholders_cannot_escape_in_values_or_goals() {
+    fn local_placeholders_cannot_escape_in_values_or_goals() -> Result<(), SolveError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = TestTys::new();
-        let p = tys.mk(TyKind::Placeholder(2, 0)).expect("type placeholder");
-        let r = tys.mk(TyKind::RePlaceholder(3, 0)).expect("region placeholder");
+        let p = tys.mk(TyKind::Placeholder(2, 0))?;
+        let r = tys.mk(TyKind::RePlaceholder(3, 0))?;
         let mut responses = Responses::new_in(alloc);
         let mut c = Canon::new_in(alloc);
         let mut tmp = Vec::new_in(alloc);
         let g = RespGoal { source: GoalSource::Misc, bound: 0, pred: Pred::TypeOutlives { ty: p, region: r } };
-        let escaped = responses.make_for_input(&tys, &mut c, &mut tmp, &[p], &[], Certainty::Yes, Via::None, 1).expect("value");
-        let residual = responses.make_for_input(&tys, &mut c, &mut tmp, &[], &[g], Certainty::Yes, Via::None, 2).expect("goal");
+        let escaped = responses.make_for_input(&tys, &mut c, &mut tmp, &[p], &[], Certainty::Yes, Via::None, 1)?;
+        let residual = responses.make_for_input(&tys, &mut c, &mut tmp, &[], &[g], Certainty::Yes, Via::None, 2)?;
         for id in [escaped, residual] {
             assert!(responses.is_identity(id));
             assert_eq!(responses.certainty(id), Certainty::Ambiguous);
         }
-        let allowed = responses.make_for_input(&tys, &mut c, &mut tmp, &[], &[g], Certainty::Yes, Via::None, 3).expect("visible");
+        let allowed = responses.make_for_input(&tys, &mut c, &mut tmp, &[], &[g], Certainty::Yes, Via::None, 3)?;
         assert_eq!(responses.certainty(allowed), Certainty::Yes);
+        Ok(())
     }
 
     #[test]
-    fn failed_application_rolls_back_bindings_and_residual_goals() {
+    fn failed_application_rolls_back_bindings_and_residual_goals() -> Result<(), SolveError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = TestTys::new();
-        let x = tys.fresh(VarKind::Ty).expect("x");
-        let y = tys.mk(TyKind::Char).expect("char");
+        let x = tys.fresh(VarKind::Ty)?;
+        let y = tys.mk(TyKind::Char)?;
         let mut responses = Responses::new_in(alloc);
         let mut d = Decode::new_in(alloc);
         let mut deferred = Vec::new_in(alloc);
         let mut goals = guard(cap::Vec::new(), alloc);
-        let mismatch = responses.push_cached(&[2, 1, T_BOOL, 1, T_BOOL, 0], Certainty::Yes, Via::None).expect("mismatch");
+        let mismatch = responses.push_cached(&[2, 1, T_BOOL, 1, T_BOOL, 0], Certainty::Yes, Via::None)?;
         let result = with alloc = alloc { responses.apply(&mut tys, &mut d, &mut deferred, mismatch, &[x, y], &mut goals.0) };
-        assert!(!result.expect("apply"));
+        assert!(!result?);
         assert_eq!(tys.shallow_resolve(x), x);
         let bad = responses.push_cached(
             &[1, 1, T_BOOL, 2, 0, 0, 2, T_BOOL, header(P_WF, 1), 99, 0, 0],
             Certainty::Yes, Via::None,
-        ).expect("bad source");
+        )?;
         let result = with alloc = alloc { responses.apply(&mut tys, &mut d, &mut deferred, bad, &[x], &mut goals.0) };
         assert!(result.is_err());
         assert_eq!(tys.shallow_resolve(x), x);
         assert!(goals.0.is_empty());
+        Ok(())
     }
 }

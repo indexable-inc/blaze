@@ -753,7 +753,7 @@ impl<'a> DropWith<Alloc<'a>> for DbspImplIndex<'_> {
 
 #[cfg(test)]
 #[test]
-fn any_int_tracks_arbitrary_width_insertions_and_retractions() {
+fn any_int_tracks_arbitrary_width_insertions_and_retractions() -> Result<(), ZSetError> {
     use crate::term::{IntTy, UintTy};
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -773,8 +773,10 @@ fn any_int_tracks_arbitrary_width_insertions_and_retractions() {
             },
             weight: 1,
         };
-        let signed = change(Def(2), Shape::Int(IntTy::bits(1).unwrap()));
-        let unsigned = change(Def(3), Shape::Uint(UintTy::bits(127).unwrap()));
+        let Some(signed_width) = IntTy::bits(1) else { panic!("expected a valid i1 width") };
+        let Some(unsigned_width) = UintTy::bits(127) else { panic!("expected a valid u127 width") };
+        let signed = change(Def(2), Shape::Int(signed_width));
+        let unsigned = change(Def(3), Shape::Uint(unsigned_width));
         let blanket = change(Def(4), Shape::Blanket);
         let other = change(Def(1), Shape::Blanket);
         for (edits, expected) in [
@@ -786,18 +788,19 @@ fn any_int_tracks_arbitrary_width_insertions_and_retractions() {
         ] {
             let before = index.0.bucket_impls(trait_id, Shape::AnyInt).digest;
             index.0.record_goal(42, &[Read { question: Question::Impls(trait_id, Shape::AnyInt), digest: before }]);
-            let invalid = guard(index.0.apply_impl_delta(edits, &mut stats).unwrap(), alloc);
+            let invalid = guard(index.0.apply_impl_delta(edits, &mut stats)?, alloc);
             assert!(invalid.0.contains(&42u128));
             let after = index.0.bucket_impls(trait_id, Shape::AnyInt);
             assert_eq!(after.impls, expected);
             assert_ne!(before, after.digest);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn sparse_join_counts_blankets_once_and_cancels_wide_products() {
+fn sparse_join_counts_blankets_once_and_cancels_wide_products() -> Result<(), ZSetError> {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let mut old = guard(ZSet::new(), alloc);
@@ -819,12 +822,12 @@ fn sparse_join_counts_blankets_once_and_cancels_wide_products() {
                 },
             };
             let goal = GoalDepKey { trait_id, head, goal_digest: n };
-            old.0.add_weight(key, i32::MAX).unwrap();
-            delta.0.add_weight(key, 1 - i32::MAX).unwrap();
-            goals.0.add_weight(goal, 1).unwrap();
-            changes.0.add_weight(goal, i32::MAX - 2).unwrap();
+            old.0.add_weight(key, i32::MAX)?;
+            delta.0.add_weight(key, 1 - i32::MAX)?;
+            goals.0.add_weight(goal, 1)?;
+            changes.0.add_weight(goal, i32::MAX - 2)?;
         }
-        let out = guard(bilinear_join(&old.0, &goals.0, &delta.0, &changes.0).unwrap(), alloc);
+        let out = guard(bilinear_join(&old.0, &goals.0, &delta.0, &changes.0)?, alloc);
         assert_eq!(out.0.len(), 128);
         for (i, entry) in (0u128..).zip(out.0.entries()) {
             let (a, b) = entry.key;
@@ -833,4 +836,5 @@ fn sparse_join_counts_blankets_once_and_cancels_wide_products() {
             assert_eq!(entry.weight, -1);
         }
     }
+    Ok(())
 }

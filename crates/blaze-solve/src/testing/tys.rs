@@ -499,73 +499,76 @@ impl Tys for TestTys {
 
 #[cfg(test)]
 #[test]
-fn binder_local_terms_cannot_escape_via_bindings_or_deferred_aliases() {
+fn binder_local_terms_cannot_escape_via_bindings_or_deferred_aliases() -> Result<(), SolveError> {
     use crate::term::{AliasKind, FnPtrHeader, Mutbl};
     let mut t = TestTys::new();
-    let var = t.fresh(VarKind::Ty).unwrap();
-    let r = t.mk(TyKind::ReBound(0, 0)).unwrap();
-    let ty = t.mk(TyKind::Bool).unwrap();
-    let open = t.mk(TyKind::Ref(r, ty, Mutbl::Not)).unwrap();
+    let var = t.fresh(VarKind::Ty)?;
+    let r = t.mk(TyKind::ReBound(0, 0))?;
+    let ty = t.mk(TyKind::Bool)?;
+    let open = t.mk(TyKind::Ref(r, ty, Mutbl::Not))?;
     let mut ptr = |arg| {
-        let io = t.mk_list(&[arg, ty]).unwrap();
-        t.mk_fn_ptr(io, FnPtrHeader::RUST, FnBinder { bound_vars: 1, effects: None }).unwrap()
+        let io = t.mk_list(&[arg, ty])?;
+        t.mk_fn_ptr(io, FnPtrHeader::RUST, FnBinder { bound_vars: 1, effects: None })
     };
-    let left = ptr(var);
-    let right = ptr(open);
+    let left = ptr(var)?;
+    let right = ptr(open)?;
     let mut deferred = OVec::new_in(blaze_own::testing::heap().alloc());
-    assert!(!t.unify(left, right, Relate::Structural, &mut deferred).unwrap());
+    assert!(!t.unify(left, right, Relate::Structural, &mut deferred)?);
     assert_eq!(t.shallow_resolve(var), var);
-    let alias = t.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(1), List::EMPTY)).unwrap();
-    assert!(!t.unify(alias, open, Relate::Lazy, &mut deferred).unwrap());
+    let alias = t.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(1), List::EMPTY))?;
+    assert!(!t.unify(alias, open, Relate::Lazy, &mut deferred)?);
     assert!(deferred.is_empty());
-    assert!(t.unify(var, right, Relate::Structural, &mut deferred).unwrap());
+    assert!(t.unify(var, right, Relate::Structural, &mut deferred)?);
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn pattern_under_out_ref_unifies_and_resolves_structurally() {
+fn pattern_under_out_ref_unifies_and_resolves_structurally() -> Result<(), SolveError> {
     let mut t = TestTys::new();
-    let region = t.mk(TyKind::ReErased).unwrap();
-    let var = t.fresh(VarKind::Ty).unwrap();
-    let concrete = t.mk(TyKind::Bool).unwrap();
+    let region = t.mk(TyKind::ReErased)?;
+    let var = t.fresh(VarKind::Ty)?;
+    let concrete = t.mk(TyKind::Bool)?;
     let mut wrap = |base| {
-        let pat = t.mk(TyKind::Pat(base, List::EMPTY)).unwrap();
-        t.mk(TyKind::OutRef(region, pat)).unwrap()
+        let pat = t.mk(TyKind::Pat(base, List::EMPTY))?;
+        t.mk(TyKind::OutRef(region, pat))
     };
-    let lhs = wrap(var);
-    let rhs = wrap(concrete);
+    let lhs = wrap(var)?;
+    let rhs = wrap(concrete)?;
     let mut deferred = OVec::new_in(blaze_own::testing::heap().alloc());
-    assert!(t.unify(lhs, rhs, Relate::Structural, &mut deferred).unwrap());
-    assert_eq!(t.resolve(lhs, 0).unwrap(), rhs);
+    assert!(t.unify(lhs, rhs, Relate::Structural, &mut deferred)?);
+    assert_eq!(t.resolve(lhs, 0)?, rhs);
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn sort_mismatch_rolls_back_before_defer_or_bind() {
+fn sort_mismatch_rolls_back_before_defer_or_bind() -> Result<(), SolveError> {
     use crate::term::{AliasKind, Def, ValTy};
     let mut t = TestTys::new();
-    let ty = t.fresh(VarKind::Ty).unwrap();
-    let n = t.fresh(VarKind::Const).unwrap();
-    let r = t.fresh(VarKind::Region).unwrap();
-    let bool_ty = t.mk(TyKind::Bool).unwrap();
-    let len = t.mk(TyKind::ConstValue(ValTy::USIZE, 4)).unwrap();
-    let alias = t.mk(TyKind::Alias(Rigid::No, AliasKind::Const, Def(1), List::EMPTY)).unwrap();
-    let region = t.mk(TyKind::ReErased).unwrap();
-    let error = t.mk(TyKind::Error).unwrap();
+    let ty = t.fresh(VarKind::Ty)?;
+    let n = t.fresh(VarKind::Const)?;
+    let r = t.fresh(VarKind::Region)?;
+    let bool_ty = t.mk(TyKind::Bool)?;
+    let len = t.mk(TyKind::ConstValue(ValTy::USIZE, 4))?;
+    let alias = t.mk(TyKind::Alias(Rigid::No, AliasKind::Const, Def(1), List::EMPTY))?;
+    let region = t.mk(TyKind::ReErased)?;
+    let error = t.mk(TyKind::Error)?;
     let mut deferred = OVec::new_in(blaze_own::testing::heap().alloc());
     for (a, b) in [(ty, n), (ty, alias), (ty, len), (bool_ty, n), (r, ty), (r, n), (region, bool_ty)] {
-        assert!(!t.unify(a, b, Relate::Lazy, &mut deferred).unwrap());
-        assert!(!t.unify(b, a, Relate::Structural, &mut deferred).unwrap());
+        assert!(!t.unify(a, b, Relate::Lazy, &mut deferred)?);
+        assert!(!t.unify(b, a, Relate::Structural, &mut deferred)?);
     }
-    let lhs = t.mk(TyKind::Array(ty, n)).unwrap();
-    let malformed = t.mk(TyKind::Array(bool_ty, bool_ty)).unwrap();
-    assert!(!t.unify(lhs, malformed, Relate::Structural, &mut deferred).unwrap());
+    let lhs = t.mk(TyKind::Array(ty, n))?;
+    let malformed = t.mk(TyKind::Array(bool_ty, bool_ty))?;
+    assert!(!t.unify(lhs, malformed, Relate::Structural, &mut deferred)?);
     assert_eq!(t.bindings_len(), 0);
     assert!(deferred.is_empty());
-    assert!(t.unify(error, len, Relate::Structural, &mut deferred).unwrap());
-    assert!(t.unify(alias, n, Relate::Lazy, &mut deferred).unwrap());
+    assert!(t.unify(error, len, Relate::Structural, &mut deferred)?);
+    assert!(t.unify(alias, n, Relate::Lazy, &mut deferred)?);
     assert_eq!(deferred.len(), 1);
-    let rhs = t.mk(TyKind::Array(bool_ty, len)).unwrap();
-    assert!(t.unify(lhs, rhs, Relate::Structural, &mut deferred).unwrap());
-    assert_eq!(t.resolve(lhs, 0).unwrap(), rhs);
+    let rhs = t.mk(TyKind::Array(bool_ty, len))?;
+    assert!(t.unify(lhs, rhs, Relate::Structural, &mut deferred)?);
+    assert_eq!(t.resolve(lhs, 0)?, rhs);
+    Ok(())
 }

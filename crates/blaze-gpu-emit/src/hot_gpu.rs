@@ -1031,13 +1031,13 @@ mod tests {
         RegionKind, ScalarTy, Uniformity,
     };
     use blaze_own::{
-        Alloc, DropWith, Erased,
+        Alloc, DropWith, Erased, LinearGuard,
         cap::CompactVec,
         testing::{Counting, FailAt, TestHeap},
     };
 
     use super::{
-        ComptimeConstBlob, ShaderBlobOpts, ShaderChangeKind, ShaderStage, ShaderTarget,
+        CompiledShaderBlob, ComptimeConstBlob, EmitError, ShaderBlobOpts, ShaderChangeKind, ShaderStage, ShaderTarget,
         SnapshotPair, UniformFieldDiffKind, UniformFieldSpec, UniformLayoutSpec, compile_shader_blob,
         diff_shader_and_const_blobs, diff_shader_blobs, hash_uniform_layout, pair_snapshots,
     };
@@ -1100,12 +1100,11 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_pairs_preserve_first_matches_and_order_by_key() {
+    fn snapshot_pairs_preserve_first_matches_and_order_by_key() -> Result<(), blaze_own::AllocFailure> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let pairs = pair_snapshots(&[3, 1, 3, 4], &[3, 2, 3], |value| *value)
-                .expect("pair test snapshots");
+            let pairs = pair_snapshots(&[3, 1, 3, 4], &[3, 2, 3], |value| *value)?;
             assert_eq!(pairs.as_slice(), &[
                 SnapshotPair::Removed((1, &1)),
                 SnapshotPair::Present { old: None, new: (1, &2) },
@@ -1116,6 +1115,7 @@ mod tests {
             pairs.free();
         }
         counting.assert_empty();
+        Ok(())
     }
 
     fn make_compute_shader(add_const: i32) -> AirGpuModule using alloc: Alloc<'_> {
@@ -1200,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn shader_edit_produces_minimal_deterministic_delta_and_checks_uniform_schema_zero_leak() {
+    fn shader_edit_produces_minimal_deterministic_delta_and_checks_uniform_schema_zero_leak() -> Result<(), EmitError> {
         let counting = Counting::new(TestHeap);
 
         let erased = Erased::new(&counting);
@@ -1254,16 +1254,13 @@ mod tests {
                 fields: &u_fields_v2_changed,
             };
 
-            let m_unchanged = make_compute_shader(10);
-            let m_edited_v1 = make_compute_shader(20);
-            let m_edited_v2 = make_compute_shader(99);
+            let m_unchanged = LinearGuard::new(make_compute_shader(10), |m| m.drop_with(handle));
+            let m_edited_v1 = LinearGuard::new(make_compute_shader(20), |m| m.drop_with(handle));
+            let m_edited_v2 = LinearGuard::new(make_compute_shader(99), |m| m.drop_with(handle));
 
-            let v_unchanged = verify_module(&m_unchanged)
-                .unwrap_or_else(|e| panic!("verify m_unchanged: {}", e.describe()));
-            let v_edited_v1 = verify_module(&m_edited_v1)
-                .unwrap_or_else(|e| panic!("verify m_edited_v1: {}", e.describe()));
-            let v_edited_v2 = verify_module(&m_edited_v2)
-                .unwrap_or_else(|e| panic!("verify m_edited_v2: {}", e.describe()));
+            let v_unchanged = verify_module(&m_unchanged)?;
+            let v_edited_v1 = verify_module(&m_edited_v1)?;
+            let v_edited_v2 = verify_module(&m_edited_v2)?;
 
             // Build snapshot 1 (2 shaders: one WGSL unchanged, one MSL edited)
             let b_wgsl_old = compile_shader_blob(
@@ -1281,8 +1278,8 @@ mod tests {
                     safety_policy: GpuSafetyPolicy::default(),
                     ptx_target: PtxTarget::Sm80,
                 },
-            )
-            .unwrap();
+            )?;
+            let b_wgsl_old = LinearGuard::new(b_wgsl_old, |blob| blob.drop_with(handle));
             let b_msl_old = compile_shader_blob(
                 &m_edited_v1,
                 &v_edited_v1,
@@ -1298,8 +1295,8 @@ mod tests {
                     safety_policy: GpuSafetyPolicy::default(),
                     ptx_target: PtxTarget::Sm80,
                 },
-            )
-            .unwrap();
+            )?;
+            let b_msl_old = LinearGuard::new(b_msl_old, |blob| blob.drop_with(handle));
 
             // Build snapshot 2: `cull_cs` unchanged, `shade_cs` edited with SAME uniform schema!
             let b_wgsl_new = compile_shader_blob(
@@ -1317,8 +1314,8 @@ mod tests {
                     safety_policy: GpuSafetyPolicy::default(),
                     ptx_target: PtxTarget::Sm80,
                 },
-            )
-            .unwrap();
+            )?;
+            let b_wgsl_new = LinearGuard::new(b_wgsl_new, |blob| blob.drop_with(handle));
             let b_msl_new_compat = compile_shader_blob(
                 &m_edited_v2,
                 &v_edited_v2,
@@ -1334,30 +1331,36 @@ mod tests {
                     safety_policy: GpuSafetyPolicy::default(),
                     ptx_target: PtxTarget::Sm80,
                 },
-            )
-            .unwrap();
+            )?;
+            let b_msl_new_compat = LinearGuard::new(b_msl_new_compat, |blob| blob.drop_with(handle));
 
             let lut_old =
                 ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 3, 4])
-                    .expect("build LUT snapshot");
+                    .map_err(EmitError::Allocation)?;
+            let lut_old = LinearGuard::new(lut_old, |lut| lut.drop_with(handle));
             let lut_new =
                 ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 9, 4])
-                    .expect("build LUT snapshot");
+                    .map_err(EmitError::Allocation)?;
+            let lut_new = LinearGuard::new(lut_new, |lut| lut.drop_with(handle));
 
-            let mut old_blobs = CompactVec::new();
-            old_blobs.push(b_wgsl_old);
-            old_blobs.push(b_msl_old);
-            let mut new_compat_blobs = CompactVec::new();
-            new_compat_blobs.push(b_msl_new_compat);
-            new_compat_blobs.push(b_wgsl_new); // reversed order tests determinism
+            let mut old_blobs = LinearGuard::new(CompactVec::new(), |v: CompactVec<CompiledShaderBlob>| {
+                v.drop_with_alloc_elems(handle);
+            });
+            old_blobs.push(LinearGuard::dismiss(b_wgsl_old));
+            old_blobs.push(LinearGuard::dismiss(b_msl_old));
+            let mut new_compat_blobs = LinearGuard::new(CompactVec::new(), |v: CompactVec<CompiledShaderBlob>| {
+                v.drop_with_alloc_elems(handle);
+            });
+            new_compat_blobs.push(LinearGuard::dismiss(b_msl_new_compat));
+            new_compat_blobs.push(LinearGuard::dismiss(b_wgsl_new)); // reversed order tests determinism
 
             let delta = diff_shader_and_const_blobs(
                 old_blobs.as_slice(),
                 new_compat_blobs.as_slice(),
-                core::slice::from_ref(&lut_old),
-                core::slice::from_ref(&lut_new),
+                core::slice::from_ref(&*lut_old),
+                core::slice::from_ref(&*lut_new),
             )
-            .expect("diff shader snapshots");
+            .map_err(EmitError::Allocation)?;
             assert_eq!(delta.unchanged_shaders, 1, "unchanged WGSL shader must not be re-uploaded");
             assert_eq!(delta.shader_changes.len(), 1, "only edited MSL shader should be in delta");
             assert!(delta.all_live_hot_swappable());
@@ -1385,14 +1388,14 @@ mod tests {
                     safety_policy: GpuSafetyPolicy::default(),
                     ptx_target: PtxTarget::Sm80,
                 },
-            )
-            .unwrap();
+            )?;
+            let b_msl_new_incompat = LinearGuard::new(b_msl_new_incompat, |blob| blob.drop_with(handle));
 
             let incompat_delta = diff_shader_blobs(
                 &old_blobs.as_slice()[1..2],
-                core::slice::from_ref(&b_msl_new_incompat),
+                core::slice::from_ref(&*b_msl_new_incompat),
             )
-            .expect("diff shader snapshots");
+            .map_err(EmitError::Allocation)?;
             assert!(!incompat_delta.all_live_hot_swappable());
             assert_eq!(incompat_delta.shader_changes.len(), 1);
             match &incompat_delta.shader_changes.as_slice()[0].kind {
@@ -1419,17 +1422,9 @@ mod tests {
                 other => panic!("expected UniformSchemaMismatch, got {other:?}"),
             }
             incompat_delta.drop_with(handle);
-
-            old_blobs.drop_with_alloc_elems(handle);
-            new_compat_blobs.drop_with_alloc_elems(handle);
-            b_msl_new_incompat.drop_with(handle);
-            lut_old.drop_with(handle);
-            lut_new.drop_with(handle);
-            m_unchanged.free();
-            m_edited_v1.free();
-            m_edited_v2.free();
         }
 
         counting.assert_empty();
+        Ok(())
     }
 }

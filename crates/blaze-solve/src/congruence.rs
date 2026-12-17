@@ -950,50 +950,58 @@ impl<'a> DropWith<Alloc<'a>> for CongruenceTable {
 
 #[cfg(test)]
 #[test]
-fn wide_signatures_bound_rehash_work_and_rollback_the_whole_path() {
+fn wide_signatures_bound_rehash_work_and_rollback_the_whole_path() -> Result<(), CongruenceError> {
     use crate::guarded::guard;
     use crate::testing::tys::TestTys;
     use crate::{TyKind, Tys};
 
     let alloc = blaze_own::testing::heap().alloc();
-    let mut tys = TestTys::new();
-    let a = tys.mk(TyKind::Bool).unwrap();
-    let b = tys.mk(TyKind::Char).unwrap();
-    let mut fields = [a; FANOUT * FANOUT + 1];
-    let left = tys.mk_list(&fields).unwrap();
-    fields[FANOUT * FANOUT] = b;
-    let right = tys.mk_list(&fields).unwrap();
-    let left = tys.mk(TyKind::Tuple(left)).unwrap();
-    let right = tys.mk(TyKind::Tuple(right)).unwrap();
-    let words = |t| {
-        let mut out = blaze_own::Vec::new_in(alloc);
-        canon::Canon::new_in(alloc).term(&tys, &mut out, t).unwrap();
-        out
+    let signatures = || {
+        let mut tys = TestTys::new();
+        let a = tys.mk(TyKind::Bool)?;
+        let b = tys.mk(TyKind::Char)?;
+        let mut fields = [a; FANOUT * FANOUT + 1];
+        let left = tys.mk_list(&fields)?;
+        fields[FANOUT * FANOUT] = b;
+        let right = tys.mk_list(&fields)?;
+        let left = tys.mk(TyKind::Tuple(left))?;
+        let right = tys.mk(TyKind::Tuple(right))?;
+        let words = |t| {
+            let mut out = blaze_own::Vec::new_in(alloc);
+            canon::Canon::new_in(alloc).term(&tys, &mut out, t)?;
+            Ok::<_, crate::SolveError>(out)
+        };
+        Ok::<_, crate::SolveError>((words(left)?, words(right)?, words(a)?, words(b)?))
+    };
+    let (left, right, a, b) = match signatures() {
+        Ok(terms) => terms,
+        Err(error) => panic!("failed to build canonical terms: {error:?}"),
     };
     let mut table = guard(CongruenceTable::new(), alloc);
     with alloc = alloc {
-        let (x, _) = table.0.intern_canon_term(&words(left)).unwrap();
-        let (y, _) = table.0.intern_canon_term(&words(right)).unwrap();
-        let (a, _) = table.0.intern_canon_term(&words(a)).unwrap();
-        let (b, _) = table.0.intern_canon_term(&words(b)).unwrap();
+        let (x, _) = table.0.intern_canon_term(&left)?;
+        let (y, _) = table.0.intern_canon_term(&right)?;
+        let (a, _) = table.0.intern_canon_term(&a)?;
+        let (b, _) = table.0.intern_canon_term(&b)?;
         assert_ne!(x, y);
         assert!(table.0.nodes.iter().all(|node| node.children.range().len() <= FANOUT));
         let mark = table.0.checkpoint();
-        table.0.merge_proven(a, b, CongruencePlant::None, 17).unwrap();
+        table.0.merge_proven(a, b, CongruencePlant::None, 17)?;
         assert!(table.0.equiv(x, y));
         let mut labels = guard(Vec::new(), alloc);
-        table.0.explain_term(&words(left), &mut labels.0).unwrap();
-        table.0.explain_term(&words(right), &mut labels.0).unwrap();
+        table.0.explain_term(&left, &mut labels.0)?;
+        table.0.explain_term(&right, &mut labels.0)?;
         assert!(labels.0.contains(&17));
         table.0.rollback(mark);
         assert!(!table.0.equiv(x, y));
-        assert_eq!(table.0.intern_canon_term(&words(right)).unwrap(), (y, true));
+        assert_eq!(table.0.intern_canon_term(&right)?, (y, true));
         let fresh = table.0.checkpoint();
-        table.0.merge_proven(a, b, CongruencePlant::None, 18).unwrap();
+        table.0.merge_proven(a, b, CongruencePlant::None, 18)?;
         table.0.rollback(mark);
         assert!(table.0.equiv(x, y));
         assert_eq!(table.0.merged_classes_since(mark).count(), 0);
         table.0.rollback(fresh);
         assert!(!table.0.equiv(x, y));
     }
+    Ok(())
 }

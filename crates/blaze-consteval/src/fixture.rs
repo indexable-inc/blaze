@@ -320,29 +320,34 @@ struct Body {
 
 #[cfg(test)]
 #[test]
-fn constant_range_bound_requests_its_checked_instance() {
+fn constant_range_bound_requests_its_checked_instance() -> Result<(), alloc::string::String> {
     let mut world = World::new();
     let bound = world.konst("LIMIT", "u32", "7");
     let item = world.konst("MATCH", "u32", "match 3u32 { 0..=LIMIT => 1, _ => 0 }");
     world.build();
     // The fixture declares free constants. Supply the row an inherent constant
     // on a generic impl would have, then inspect the request before settlement.
-    let checked = &mut world.tables.bodies.iter_mut().find(|b| b.key == item).unwrap().checked;
-    let &[pat] = checked.pat_defs.column::<0>() else { panic!("expected one constant bound") };
-    let arg = checked.types.intern(PNode::Bool).unwrap();
-    let args = checked.types.intern_list(&[arg]).unwrap();
+    let checked = &mut world.tables.bodies.iter_mut().find(|b| b.key == item).ok_or("missing MATCH body")?.checked;
+    let &[pat] = checked.pat_defs.column::<0>() else { return Err("expected one constant bound".into()) };
+    let type_error = |e: blaze_typeck::CheckError| alloc::format!("{e:?}");
+    let arg = checked.types.intern(PNode::Bool).map_err(type_error)?;
+    let args = checked.types.intern_list(&[arg]).map_err(type_error)?;
     checked.pat_const_args.push((pat, args));
 
     let alloc = heap();
     let mut ground = PortableTys::new_in(alloc);
     let mut layouts = Layouts::new_in(alloc);
     let mut codes = Codes::new_in(alloc);
-    let result = crate::value_of(&world, &mut layouts, &mut codes, item, List::EMPTY, &mut ground, Limits::DEFAULT, alloc).unwrap();
-    let Answer::Need(Need { kind: NeedKind::Value, item, args }) = result else { panic!("expected a constant request") };
+    let result = crate::value_of(&world, &mut layouts, &mut codes, item, List::EMPTY, &mut ground, Limits::DEFAULT, alloc)
+        .map_err(|e| alloc::format!("{e:?}"))?;
+    let Answer::Need(Need { kind: NeedKind::Value, item, args }) = result else {
+        return Err("expected a constant request".into());
+    };
     assert_eq!(item, bound);
     let view = ground.view();
-    let &[ty] = view.list(args).unwrap() else { panic!("expected one grounded argument") };
-    assert_eq!(view.node(ty).unwrap(), PNode::Bool);
+    let &[ty] = view.list(args).map_err(type_error)? else { return Err("expected one grounded argument".into()) };
+    assert_eq!(view.node(ty).map_err(type_error)?, PNode::Bool);
+    Ok(())
 }
 
 /// Converted on attachment, checked only after all declarations have been installed.

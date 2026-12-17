@@ -4497,9 +4497,9 @@ mod tests {
                 graph.set_output(stencil);
                 for metal in [true, false] {
                     if metal {
-                        emit_compute_msl(&graph, None, "halo", &mut Sink(&mut src, alloc)).unwrap();
+                        assert_eq!(emit_compute_msl(&graph, None, "halo", &mut Sink(&mut src, alloc)), Ok(()));
                     } else {
-                        emit_compute_wgsl(&graph, None, "halo", &mut Sink(&mut src, alloc)).unwrap();
+                        assert_eq!(emit_compute_wgsl(&graph, None, "halo", &mut Sink(&mut src, alloc)), Ok(()));
                     }
                     assert!(src.as_str().contains("lx - R >= W - sx_base"));
                     assert!(src.as_str().contains("sy_base == 0u && ly < R"));
@@ -4536,9 +4536,9 @@ mod tests {
                 (MslTarget::Msl41NeuralAccelerator, Msl41ElemMode::FromGraph),
                 (MslTarget::Msl41NeuralAccelerator, Msl41ElemMode::Fp32Relaxed),
             ] {
-                emit_compute_msl_for_target(
+                assert_eq!(emit_compute_msl_for_target(
                     &graph, None, "strict_mm", target, mode, &mut Sink(&mut src, alloc),
-                ).unwrap();
+                ), Ok(()));
                 assert!(src.as_str().contains("#pragma clang fp contract(off)"));
                 assert!(src.as_str().contains("acc = acc + (av * bv);"));
                 assert_eq!(
@@ -4565,7 +4565,7 @@ mod tests {
 
     #[test]
     fn strided_reductions_dispatch_every_slice_and_mask_input_coordinates() {
-        assert_eq!(reduction_stride(Shape::d4(0, 1, 65536, 65536), 1).unwrap(), 1);
+        assert_eq!(reduction_stride(Shape::d4(0, 1, 65536, 65536), 1), Ok(1));
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
@@ -4586,9 +4586,9 @@ mod tests {
             let mut src = String::new();
             for metal in [true, false] {
                 if metal {
-                    emit_compute_msl(&graph, None, "masked", &mut Sink(&mut src, alloc)).unwrap();
+                    assert_eq!(emit_compute_msl(&graph, None, "masked", &mut Sink(&mut src, alloc)), Ok(()));
                 } else {
-                    emit_compute_wgsl(&graph, None, "masked", &mut Sink(&mut src, alloc)).unwrap();
+                    assert_eq!(emit_compute_wgsl(&graph, None, "masked", &mut Sink(&mut src, alloc)), Ok(()));
                     assert!(src.as_str().contains("bitcast<f32>(0x7f800000u | (arrayLength(&out0) & 0u))"));
                     assert!(src.as_str().contains("bitcast<f32>(0xff800000u | (arrayLength(&out0) & 0u))"));
                 }
@@ -4606,7 +4606,7 @@ mod tests {
             let tensor = graph.input(1, Shape::d3(2, 3, 4), ScalarTy::F32, policy);
             let reduced = graph.reduce(tensor, MonoidOp::Max, 1, policy);
             graph.set_output(reduced);
-            emit_compute_wgsl(&graph, None, "maximum", &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_wgsl(&graph, None, "maximum", &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("else if (!(acc > mapped))"));
             assert!(src.as_str().contains("row >= 8u"));
             assert!(src.as_str().contains("(row / 4u * 3u + col) * 4u + row % 4u"));
@@ -4628,24 +4628,24 @@ mod tests {
             let scaled = graph.map_unary(input, ElemOp::Scale(0x7fc01234), policy);
             graph.set_output(scaled);
             let mut src = String::new();
-            emit_compute_msl(&graph, None, "scaled", &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_msl(&graph, None, "scaled", &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("as_type<float>(0x7fc01234u)"));
             src.clear();
-            emit_compute_wgsl(&graph, None, "blaze_f32_bits", &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_wgsl(&graph, None, "blaze_f32_bits", &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("bitcast<f32>(0x7fc01234u | (arrayLength(&out0) & 0u))"));
             assert_eq!(src.as_str().matches("fn blaze_f32_bits(").count(), 1);
             src.clear();
             let limit = graph.scale(input, f32::MAX, policy);
             graph.set_output(limit);
-            emit_compute_wgsl(&graph, None, "limit", &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_wgsl(&graph, None, "limit", &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("bitcast<f32>(0x7f7fffffu)"));
             src.clear();
             let softmax = graph.softmax(input, 0, policy);
             graph.set_output(softmax);
-            emit_compute_msl(&graph, None, "normalize", &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_msl(&graph, None, "normalize", &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("sum_exp != 0.0f"));
             src.clear();
-            emit_compute_wgsl(&graph, None, "normalize", &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_wgsl(&graph, None, "normalize", &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("sum_exp != 0.0)"));
             src.clear();
             let cast = graph.cast(input, ScalarTy::I32, policy);
@@ -4727,10 +4727,10 @@ mod tests {
                     ).is_err());
                     assert!(src.as_str().is_empty());
                 }
-                emit_compute_msl_for_target(
+                assert_eq!(emit_compute_msl_for_target(
                     &graph, None, "attention", target, Msl41ElemMode::FromGraph,
                     &mut Sink(&mut src, alloc),
-                ).unwrap();
+                ), Ok(()));
                 assert!(src.as_str().contains("alignas(16) threadgroup float smem_sp"));
                 assert!(src.as_str().contains("valid_cols = min(SEQ_LEN, qb + int(r) + 1) - kb"));
                 assert!(src.as_str().contains(if seq_len == 65 { "c0 < valid_cols" } else { "valid[c]" }));
@@ -4766,7 +4766,7 @@ mod tests {
                 if head_dim == 4097 {
                     assert!(wgsl.is_err() && src.as_str().is_empty());
                 } else {
-                    wgsl.unwrap();
+                    assert_eq!(wgsl, Ok(()));
                     assert!(src.as_str().contains("kb = kb + tile_len;"));
                     if head_dim == 128 {
                         assert!(src.as_str().contains("const KV_TILE: u32 = 16u;"));
@@ -4777,7 +4777,7 @@ mod tests {
                 if head_dim == 4097 {
                     assert!(msl.is_err() && src.as_str().is_empty());
                 } else {
-                    msl.unwrap();
+                    assert_eq!(msl, Ok(()));
                     if head_dim == 1 {
                         assert!(src.as_str().contains("kb += tile_len;"));
                     }
@@ -4811,14 +4811,14 @@ mod tests {
             let product = graph.matmul(a, b, false, policy);
             graph.set_output(product);
             let mut src = String::new();
-            emit_compute_wgsl(&graph, None, "mm", &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_wgsl(&graph, None, "mm", &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("min(TILE_K, 19u - kb)"));
             assert!(src.as_str().contains("kb = kb + k_len;"));
             assert!(src.as_str().contains("if (row < 17u) { smem_a[a_idx] = in0["));
             assert!(src.as_str().contains("if (col < 23u) { smem_b[b_idx] = in1["));
             assert!(!src.as_str().contains("select(0.0, in"));
             src.clear();
-            emit_compute_msl(&graph, None, "mm", &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_msl(&graph, None, "mm", &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("tk = tid.x; tk < k_len;"));
             assert!(src.as_str().contains("kb += k_len;"));
             src.free();

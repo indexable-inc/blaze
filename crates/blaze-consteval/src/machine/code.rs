@@ -694,65 +694,68 @@ mod pooled_tests {
     use crate::machine::Val;
 
     #[test]
-    fn immutable_values_share_rows_and_retain_exact_bits() {
+    fn immutable_values_share_rows_and_retain_exact_bits() -> Result<(), alloc::string::String> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut codes = Codes::new_in(alloc);
         let mut ground = PortableTys::new_in(alloc);
-        let int = ground.intern(PNode::Uint(UintTy::U128)).unwrap();
-        let float = ground.intern(PNode::Float(FloatTy::F64)).unwrap();
-        let boolean = ground.intern(PNode::Bool).unwrap();
-        let string = ground.intern(PNode::Str).unwrap();
-        let unit = ground.intern(PNode::Tuple(List::EMPTY)).unwrap();
-        let args = ground.intern_list(&[int, boolean]).unwrap();
-        let tuple = ground.intern(PNode::Tuple(args)).unwrap();
-        let adt = ground.intern(PNode::Adt(ItemKey(7), args)).unwrap();
-        let function = ground.intern(PNode::FnDef(ItemKey(8), args)).unwrap();
-        let usize_ty = ground.intern(PNode::Uint(UintTy::Usize)).unwrap();
-        let two = ground.intern(PNode::ConstValue { ty: usize_ty, bits: 2 }).unwrap();
-        let array = ground.intern(PNode::Array(int, two)).unwrap();
+        let setup = |err: blaze_typeck::CheckError| alloc::format!("{err:?}");
+        let refusal = |err: Refusal<'static>| alloc::format!("{err:?}");
+        let int = ground.intern(PNode::Uint(UintTy::U128)).map_err(setup)?;
+        let float = ground.intern(PNode::Float(FloatTy::F64)).map_err(setup)?;
+        let boolean = ground.intern(PNode::Bool).map_err(setup)?;
+        let string = ground.intern(PNode::Str).map_err(setup)?;
+        let unit = ground.intern(PNode::Tuple(List::EMPTY)).map_err(setup)?;
+        let args = ground.intern_list(&[int, boolean]).map_err(setup)?;
+        let tuple = ground.intern(PNode::Tuple(args)).map_err(setup)?;
+        let adt = ground.intern(PNode::Adt(ItemKey(7), args)).map_err(setup)?;
+        let function = ground.intern(PNode::FnDef(ItemKey(8), args)).map_err(setup)?;
+        let usize_ty = ground.intern(PNode::Uint(UintTy::Usize)).map_err(setup)?;
+        let two = ground.intern(PNode::ConstValue { ty: usize_ty, bits: 2 }).map_err(setup)?;
+        let array = ground.intern(PNode::Array(int, two)).map_err(setup)?;
         let table = &mut codes.table;
-        let mut check = |t, input: Constant<'_>, tag| {
-            let id = table.intern(ground.view(), t, input).unwrap();
+        let mut check = |t, input: Constant<'_>, tag| -> Result<ConstValId, alloc::string::String> {
+            let id = table.intern(ground.view(), t, input).map_err(refusal)?;
             let rows = table.pool.len();
             assert_eq!(table.pool.tag(id.intern_id()), tag);
-            assert_eq!(table.intern(ground.view(), t, input).unwrap(), id);
+            assert_eq!(table.intern(ground.view(), t, input).map_err(refusal)?, id);
             assert_eq!(table.pool.len(), rows);
-            id
+            Ok(id)
         };
-        let wide = check(int, Constant::Bits(u128::MAX), InternTag::Int);
-        let yes = check(boolean, Constant::Bits(1), InternTag::Bool);
-        let zero = check(float, Constant::Bits(0), InternTag::Float);
-        let negative = check(float, Constant::Bits(1 << 63), InternTag::Float);
-        let nan = check(float, Constant::Bits(0x7ff8_0000_0000_0001), InternTag::Float);
+        let wide = check(int, Constant::Bits(u128::MAX), InternTag::Int)?;
+        let yes = check(boolean, Constant::Bits(1), InternTag::Bool)?;
+        let zero = check(float, Constant::Bits(0), InternTag::Float)?;
+        let negative = check(float, Constant::Bits(1 << 63), InternTag::Float)?;
+        let nan = check(float, Constant::Bits(0x7ff8_0000_0000_0001), InternTag::Float)?;
         assert_ne!(zero, negative);
-        assert_ne!(nan, check(float, Constant::Bits(0x7ff8_0000_0000_0002), InternTag::Float));
-        let blob = check(string, Constant::Bytes(b"abcde"), InternTag::Bytes);
-        let f = check(function, Constant::Zst, InternTag::FnItem);
-        let z = check(unit, Constant::Zst, InternTag::Zst);
+        assert_ne!(nan, check(float, Constant::Bits(0x7ff8_0000_0000_0002), InternTag::Float)?);
+        let blob = check(string, Constant::Bytes(b"abcde"), InternTag::Bytes)?;
+        let f = check(function, Constant::Zst, InternTag::FnItem)?;
+        let z = check(unit, Constant::Zst, InternTag::Zst)?;
         let fields = [wide, yes];
-        let record = check(adt, Constant::Aggregate(0, &fields), InternTag::Struct);
-        assert_ne!(record, check(adt, Constant::Aggregate(1, &fields), InternTag::Struct));
-        check(tuple, Constant::Aggregate(0, &fields), InternTag::Tuple);
-        check(array, Constant::Aggregate(0, &[wide, wide]), InternTag::Array);
+        let record = check(adt, Constant::Aggregate(0, &fields), InternTag::Struct)?;
+        assert_ne!(record, check(adt, Constant::Aggregate(1, &fields), InternTag::Struct)?);
+        check(tuple, Constant::Aggregate(0, &fields), InternTag::Tuple)?;
+        check(array, Constant::Aggregate(0, &[wide, wide]), InternTag::Array)?;
 
         let (bytes, remap) = table.pool.encode_snapshot_with_remap(alloc);
-        let view = InternPoolView::from_bytes(&bytes).unwrap();
+        let view = InternPoolView::from_bytes(&bytes).map_err(|err| alloc::format!("{err:?}"))?;
         let mapped = |id: ConstValId| ConstValId::from_raw(remap[id.index()].raw());
         for (id, v) in [(wide, Val::int(u128::MAX)), (yes, Val::Int(1)),
                         (negative, Val::Int(1 << 63)), (nan, Val::Int(0x7ff8_0000_0000_0001)),
                         (f, Val::Zst), (z, Val::Zst)] {
-            assert_eq!(Val::immediate(view.const_val(mapped(id))).unwrap(), v);
+            assert_eq!(Val::immediate(view.const_val(mapped(id))).map_err(refusal)?, v);
         }
         let ConstValRef::Struct { fields, .. } = view.const_val(mapped(record)) else { panic!("expected struct") };
         assert_eq!(view.const_list(fields).get(0), Some(mapped(wide).raw()));
         assert_eq!(view.const_list(fields).get(1), Some(mapped(yes).raw()));
         let ConstValRef::Bytes { bytes, .. } = view.const_val(mapped(blob)) else { panic!("expected bytes") };
         let mut mem = crate::mem::Memory::new_in(10, alloc);
-        let first = mem.literal(bytes).unwrap();
-        let second = mem.literal(bytes).unwrap();
+        let first = mem.literal(bytes).map_err(refusal)?;
+        let second = mem.literal(bytes).map_err(refusal)?;
         assert_ne!(first, second);
-        assert_eq!(mem.bytes(first).unwrap(), b"abcde");
-        assert_eq!(mem.bytes(second).unwrap(), b"abcde");
+        assert_eq!(mem.bytes(first).map_err(refusal)?, b"abcde");
+        assert_eq!(mem.bytes(second).map_err(refusal)?, b"abcde");
+        Ok(())
     }
 }
 

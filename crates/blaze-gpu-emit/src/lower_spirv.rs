@@ -3393,104 +3393,107 @@ mod tests {
     use blaze_own::{Erased, testing::{Counting, TestHeap}};
 
     #[test]
-    fn reject_malformed_strings_constants_and_memory_operands() {
+    fn reject_malformed_strings_constants_and_memory_operands() -> Result<(), LowerGpuError> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
             let mut words = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
             words.extend_from_slice(&[SPIRV_MAGIC, SPIRV_VERSION_1_6, 0, 9, 0]);
-            emit_inst_str(&mut words, OP_EXTENSION, &[], "abcé", &[]).unwrap();
+            emit_inst_str(&mut words, OP_EXTENSION, &[], "abcé", &[])?;
             assert!(validate_spirv(words.as_slice()).is_ok());
             for malformed in [0x0000_00c3, 0x0061_0062, 0x6161_6161] {
                 words.truncate(5);
-                emit_inst(&mut words, OP_EXTENSION, &[malformed]).expect("encode test instruction");
+                emit_inst(&mut words, OP_EXTENSION, &[malformed])?;
                 assert!(matches!(
                     validate_spirv(words.as_slice()),
                     Err(SpirvValidationError::InvalidOperands { opcode: OP_EXTENSION, .. })
                 ));
             }
             words.truncate(5);
-            emit_inst(&mut words, OP_TYPE_INT, &[1, 32, 2]).expect("encode test instruction");
+            emit_inst(&mut words, OP_TYPE_INT, &[1, 32, 2])?;
             assert!(matches!(
                 validate_spirv(words.as_slice()),
                 Err(SpirvValidationError::InvalidOperands { opcode: OP_TYPE_INT, .. })
             ));
             words.truncate(5);
-            emit_inst(&mut words, OP_TYPE_FLOAT, &[1, 64]).expect("encode test instruction");
-            emit_inst(&mut words, OP_CONSTANT, &[1, 2, 0]).expect("encode test instruction");
+            emit_inst(&mut words, OP_TYPE_FLOAT, &[1, 64])?;
+            emit_inst(&mut words, OP_CONSTANT, &[1, 2, 0])?;
             assert!(matches!(
                 validate_spirv(words.as_slice()),
                 Err(SpirvValidationError::InvalidOperands { opcode: OP_CONSTANT, .. })
             ));
             words.truncate(8);
-            emit_inst(&mut words, OP_CONSTANT, &[1, 2, 0, 0]).expect("encode test instruction");
-            emit_inst(&mut words, OP_TYPE_VOID, &[3]).expect("encode test instruction");
-            emit_inst(&mut words, OP_TYPE_FUNCTION, &[4, 3]).expect("encode test instruction");
-            emit_inst(&mut words, OP_FUNCTION, &[3, 5, 0, 4]).expect("encode test instruction");
-            emit_inst(&mut words, OP_LABEL, &[6]).expect("encode test instruction");
-            emit_inst(&mut words, OP_SELECTION_MERGE, &[7, 0]).expect("encode test instruction");
-            emit_inst(&mut words, OP_SWITCH, &[2, 7]).expect("encode test instruction");
+            emit_inst(&mut words, OP_CONSTANT, &[1, 2, 0, 0])?;
+            emit_inst(&mut words, OP_TYPE_VOID, &[3])?;
+            emit_inst(&mut words, OP_TYPE_FUNCTION, &[4, 3])?;
+            emit_inst(&mut words, OP_FUNCTION, &[3, 5, 0, 4])?;
+            emit_inst(&mut words, OP_LABEL, &[6])?;
+            emit_inst(&mut words, OP_SELECTION_MERGE, &[7, 0])?;
+            emit_inst(&mut words, OP_SWITCH, &[2, 7])?;
             assert!(matches!(
                 validate_spirv(words.as_slice()),
                 Err(SpirvValidationError::InvalidOperands { opcode: OP_SWITCH, .. })
             ));
             words.truncate(5);
-            emit_inst(&mut words, OP_TYPE_INT, &[1, 32, 0]).expect("encode test instruction");
-            emit_inst(&mut words, OP_CONSTANT, &[1, 8, 0]).expect("encode test instruction");
-            emit_inst(&mut words, OP_TYPE_POINTER, &[2, STORAGE_FUNCTION, 1]).expect("encode test instruction");
-            emit_inst(&mut words, OP_TYPE_VOID, &[3]).expect("encode test instruction");
-            emit_inst(&mut words, OP_TYPE_FUNCTION, &[4, 3]).expect("encode test instruction");
-            emit_inst(&mut words, OP_FUNCTION, &[3, 5, 0, 4]).expect("encode test instruction");
-            emit_inst(&mut words, OP_LABEL, &[6]).expect("encode test instruction");
-            emit_inst(&mut words, OP_VARIABLE, &[2, 7, STORAGE_FUNCTION]).expect("encode test instruction");
-            emit_inst(&mut words, OP_STORE, &[7, 8, 2, 3]).expect("encode test instruction");
+            emit_inst(&mut words, OP_TYPE_INT, &[1, 32, 0])?;
+            emit_inst(&mut words, OP_CONSTANT, &[1, 8, 0])?;
+            emit_inst(&mut words, OP_TYPE_POINTER, &[2, STORAGE_FUNCTION, 1])?;
+            emit_inst(&mut words, OP_TYPE_VOID, &[3])?;
+            emit_inst(&mut words, OP_TYPE_FUNCTION, &[4, 3])?;
+            emit_inst(&mut words, OP_FUNCTION, &[3, 5, 0, 4])?;
+            emit_inst(&mut words, OP_LABEL, &[6])?;
+            emit_inst(&mut words, OP_VARIABLE, &[2, 7, STORAGE_FUNCTION])?;
+            emit_inst(&mut words, OP_STORE, &[7, 8, 2, 3])?;
             assert!(matches!(
                 validate_spirv(words.as_slice()),
                 Err(SpirvValidationError::InvalidOperands { opcode: OP_STORE, .. })
             ));
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn reject_truncated_integer_type_and_label_initializer() {
+    fn reject_truncated_integer_type_and_label_initializer() -> Result<(), LowerGpuError> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
             let mut words = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
             words.extend_from_slice(&[SPIRV_MAGIC, SPIRV_VERSION_1_6, 0, 8, 0]);
-            emit_inst(&mut words, OP_TYPE_INT, &[1, 32]).expect("encode test instruction");
+            emit_inst(&mut words, OP_TYPE_INT, &[1, 32])?;
             assert!(matches!(
                 validate_spirv(words.as_slice()),
                 Err(SpirvValidationError::TruncatedInstruction { word_offset: 5, .. })
             ));
             words.truncate(5);
-            emit_inst(&mut words, OP_TYPE_INT, &[1, 32, 0]).expect("encode test instruction");
-            emit_inst(&mut words, OP_TYPE_POINTER, &[2, STORAGE_FUNCTION, 1]).expect("encode test instruction");
-            emit_inst(&mut words, OP_TYPE_VOID, &[3]).expect("encode test instruction");
-            emit_inst(&mut words, OP_TYPE_FUNCTION, &[4, 3]).expect("encode test instruction");
-            emit_inst(&mut words, OP_FUNCTION, &[3, 5, 0, 4]).expect("encode test instruction");
-            emit_inst(&mut words, OP_LABEL, &[6]).expect("encode test instruction");
-            emit_inst(&mut words, OP_VARIABLE, &[2, 7, STORAGE_FUNCTION, 6]).expect("encode test instruction");
-            emit_inst(&mut words, OP_RETURN, &[]).expect("encode test instruction");
-            emit_inst(&mut words, OP_FUNCTION_END, &[]).expect("encode test instruction");
+            emit_inst(&mut words, OP_TYPE_INT, &[1, 32, 0])?;
+            emit_inst(&mut words, OP_TYPE_POINTER, &[2, STORAGE_FUNCTION, 1])?;
+            emit_inst(&mut words, OP_TYPE_VOID, &[3])?;
+            emit_inst(&mut words, OP_TYPE_FUNCTION, &[4, 3])?;
+            emit_inst(&mut words, OP_FUNCTION, &[3, 5, 0, 4])?;
+            emit_inst(&mut words, OP_LABEL, &[6])?;
+            emit_inst(&mut words, OP_VARIABLE, &[2, 7, STORAGE_FUNCTION, 6])?;
+            emit_inst(&mut words, OP_RETURN, &[])?;
+            emit_inst(&mut words, OP_FUNCTION_END, &[])?;
             assert!(matches!(
                 validate_spirv(words.as_slice()),
                 Err(SpirvValidationError::DominanceViolation { use_id: 6, .. })
             ));
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn float_integer_conversions_guard_the_source_before_truncation() {
+    fn float_integer_conversions_guard_the_source_before_truncation() -> Result<(), &'static str> {
         use crate::lower_gpu::{emit_msl, emit_wgsl};
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
             for src in [ScalarTy::F32, ScalarTy::F64] {
                 for dst in [ScalarTy::I32, ScalarTy::U32, ScalarTy::I64, ScalarTy::U64] {
-                    let mut m = AirGpuModule::new();
+                    let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+                    let m = &mut *m_guard;
                     let u = Uniformity::Uniform;
                     let pure = EffectMask::PURE;
                     let root = m.create_region(RegionKind::FuncRoot, &[(AirGpuTy::Scalar(src), u, pure)]);
@@ -3501,10 +3504,10 @@ mod tests {
                     );
                     m.seal_region(root, &[cast], &[]);
                     m.push_func("guarded_cast", root, true, [1, 1, 1]);
-                    let verified = verify_module(&m).expect("verify cast");
-                    let spv = emit_spirv(&m, &verified, 0, GpuEmitOpts::new()).expect("SPIR-V cast");
+                    let verified = verify_module(&m).map_err(|e| e.describe())?;
+                    let spv = LinearGuard::new(emit_spirv(&m, &verified, 0, GpuEmitOpts::new()).map_err(|e| e.describe())?, |v| v.drop_with(alloc));
                     let words = spv.as_words();
-                    validate_spirv(words).expect("validate guarded conversion");
+                    validate_spirv(words).map_err(|e| e.describe())?;
                     let mut at = 5;
                     let mut selected = 0;
                     let mut converted = false;
@@ -3523,28 +3526,29 @@ mod tests {
                         at += len;
                     }
                     assert!(converted);
-                    spv.free();
                     if src == ScalarTy::F32 {
-                        let metal = emit_msl(&m, &verified, 0, GpuEmitOpts::new()).expect("MSL cast");
+                        let metal = emit_msl(&m, &verified, 0, GpuEmitOpts::new())
+                            .map_err(|e| e.describe())?;
                         assert!(metal.as_str().contains("0x7f800000u ? "));
                         assert!(metal.as_str().contains(") >= "));
                         metal.free();
                         if dst.bit_width() == 32 {
-                            let wgsl = emit_wgsl(&m, &verified, 0, GpuEmitOpts::new()).expect("WGSL cast");
+                            let wgsl = emit_wgsl(&m, &verified, 0, GpuEmitOpts::new())
+                                .map_err(|e| e.describe())?;
                             assert!(wgsl.as_str().contains("select(f32("));
                             assert!(wgsl.as_str().contains("0x7f800000u"));
                             wgsl.free();
                         }
                     }
-                    m.free();
                 }
             }
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn float_extrema_distinguish_binary_and_reduction_nan_rules() {
+    fn float_extrema_distinguish_binary_and_reduction_nan_rules() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
@@ -3552,7 +3556,8 @@ mod tests {
                 (BinaryOp::Min, MonoidOp::Min, 79, OP_F_ORD_LESS_THAN),
                 (BinaryOp::Max, MonoidOp::Max, 80, OP_F_ORD_GREATER_THAN),
             ] {
-                let mut m = AirGpuModule::new();
+                let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+                let m = &mut *m_guard;
                 let u = Uniformity::Uniform;
                 let pure = EffectMask::PURE;
                 let read = EffectMask::READ_MEM;
@@ -3585,10 +3590,10 @@ mod tests {
                 );
                 m.seal_region(root, &[mul, binary, pipeline], &[m.node_outputs(pipeline)[1]]);
                 m.push_func("extrema", root, true, [1, 1, 1]);
-                let verified = verify_module(&m).expect("verify extrema kernel");
-                let spv = emit_spirv(&m, &verified, 0, GpuEmitOpts::new()).expect("emit extrema");
+                let verified = verify_module(&m).map_err(|e| e.describe())?;
+                let spv = LinearGuard::new(emit_spirv(&m, &verified, 0, GpuEmitOpts::new()).map_err(|e| e.describe())?, |v| v.drop_with(alloc));
                 let words = spv.as_words();
-                validate_spirv(words).expect("validate extrema");
+                validate_spirv(words).map_err(|e| e.describe())?;
                 let mut at = 5;
                 let mut strict = 0;
                 let mut seen = [false; 4];
@@ -3620,20 +3625,20 @@ mod tests {
                     at += len;
                 }
                 assert_eq!(seen, [true; 4]);
-                spv.free();
-                m.free();
             }
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn reject_glsl_transcendentals_without_double_precision_overloads() {
+    fn reject_glsl_transcendentals_without_double_precision_overloads() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
             for i in 0..5 {
-                let mut m = AirGpuModule::new();
+                let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+                let m = &mut *m_guard;
                 let port = (AirGpuTy::F64, Uniformity::Uniform, EffectMask::PURE);
                 let root = m.create_region(RegionKind::FuncRoot, &[port]);
                 let arg = m.region_params(root)[0];
@@ -3649,7 +3654,7 @@ mod tests {
                 );
                 m.seal_region(root, &[node], &[]);
                 m.push_func("unsupported", root, true, [1, 1, 1]);
-                let verified = verify_module(&m).expect("verify f64 input");
+                let verified = verify_module(&m).map_err(|e| e.describe())?;
                 match emit_spirv(&m, &verified, 0, GpuEmitOpts::new()) {
                     Err(e) => assert!(matches!(e, LowerGpuError::UnsupportedOperation { .. })),
                     Ok(unexpected) => {
@@ -3657,14 +3662,14 @@ mod tests {
                         panic!("emitted an invalid f64 instruction");
                     }
                 }
-                m.free();
             }
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn wide_switch_preserves_selector_and_case_bits() {
+    fn wide_switch_preserves_selector_and_case_bits() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
@@ -3672,7 +3677,8 @@ mod tests {
                 (AirGpuTy::I32, ScalarTy::U64, OP_S_CONVERT),
                 (AirGpuTy::U32, ScalarTy::I64, OP_U_CONVERT),
             ] {
-                let mut m = AirGpuModule::new();
+                let mut m_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
+                let m = &mut *m_guard;
                 let uniform = Uniformity::Uniform;
                 let pure = EffectMask::PURE;
                 let ptr = AirGpuTy::Ptr { space: AddrSpace::Constant, elem: ScalarTy::U32 };
@@ -3707,11 +3713,11 @@ mod tests {
                 );
                 m.seal_region(root, &[cast, switch], &[m.node_outputs(switch)[0]]);
                 m.push_func("wide", root, true, [1, 1, 1]);
-                let verified = verify_module(&m).unwrap_or_else(|e| panic!("{}", e.describe()));
-                let mut spv = emit_spirv(&m, &verified, 0, GpuEmitOpts::new())
-                    .unwrap_or_else(|e| panic!("{}", e.describe()));
+                let verified = verify_module(&m).map_err(|e| e.describe())?;
+                let mut spv = LinearGuard::new(emit_spirv(&m, &verified, 0, GpuEmitOpts::new())
+                    .map_err(|e| e.describe())?, |v| v.drop_with(alloc));
                 let words = spv.as_words();
-                validate_spirv(words).unwrap_or_else(|e| panic!("{}", e.describe()));
+                validate_spirv(words).map_err(|e| e.describe())?;
                 let mut at = 5;
                 let mut extended = 0;
                 let mut saw_bitcast = false;
@@ -3747,18 +3753,17 @@ mod tests {
                     at += len;
                 }
                 assert!(saw_bitcast && saw_access);
-                let switch = switch_at.expect("missing OpSwitch");
+                let switch = switch_at.ok_or("missing OpSwitch")?;
                 spv.words.as_mut_slice()[switch + 5] = 0;
                 assert!(matches!(
                     validate_spirv(spv.as_words()),
                     Err(SpirvValidationError::MissingBlockLabel { word_offset, opcode: OP_SWITCH })
                         if word_offset == switch
                 ));
-                spv.free();
-                m.free();
             }
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
