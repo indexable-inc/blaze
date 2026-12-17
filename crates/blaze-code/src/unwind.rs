@@ -417,7 +417,7 @@ impl<'b> Unwind<'b> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Action, Frame, Row, UnwindError, from_raw_rows, of_rows, of_rows_x86_64};
 
     #[test]
     fn rejects_partial_rows_even_after_a_valid_row() {
@@ -427,7 +427,7 @@ mod tests {
         for len in 1..32 {
             let result = from_raw_rows(Some(Frame::PLAIN), &bytes[..len], 12, false);
             if len == 16 {
-                assert_eq!(result.unwrap().rows(), 1);
+                assert_eq!(result.map(|unwind| unwind.rows()), Ok(1));
             } else {
                 assert_eq!(result.err(), Some(UnwindError::PartialRow { bytes: len }));
             }
@@ -440,7 +440,10 @@ mod tests {
         let mut bytes = [0u8; 16];
         bytes[0] = 8;
         bytes[4] = 4;
-        let unwind = from_raw_rows(Some(Frame::PLAIN), &bytes, 12, false).unwrap();
+        let unwind = match from_raw_rows(Some(Frame::PLAIN), &bytes, 12, false) {
+            Ok(v) => v,
+            Err(err) => panic!("unexpected fixture setup error: {err:?}"),
+        };
         unwind.row(usize::MAX / 16 + 1);
     }
 

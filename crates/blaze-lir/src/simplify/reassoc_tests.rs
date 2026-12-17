@@ -460,7 +460,7 @@ fn associative_tree_stops_at_an_impure_child_or_different_callee() {
 }
 
 #[test]
-fn aegraph_folds_only_the_verified_side_and_constant() {
+fn binary_folds_require_the_verified_side_and_constant() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let left = AlgebraicLaws::LEFT_IDENTITY;
@@ -475,6 +475,8 @@ fn aegraph_folds_only_the_verified_side_and_constant() {
         (right, Flags::PURE, [e, x], false),
         (left | right, Flags::PURE, [other, x], false),
         (idem, Flags::PURE, [x, x], true),
+        (idem | AlgebraicLaws::COMMUTATIVE, Flags::PURE, [x, x], true),
+        (left | AlgebraicLaws::COMMUTATIVE, Flags::PURE, [x, e], true),
         (idem, Flags::PURE, [y, x], false),
         (none, Flags::PURE, [e, x], false),
         (none, Flags::PURE, [x, x], false),
@@ -488,6 +490,15 @@ fn aegraph_folds_only_the_verified_side_and_constant() {
         b.ret(&[result]);
         let input = must_ok(b.finish_checked());
         let specs = [call_spec(laws)];
+        let direct = must_ok(reassociate_with_laws(input.view(), bound(input.view(), &specs), TestHeap));
+        let direct_view = direct.view();
+        must_ok(verify(direct_view));
+        if folds {
+            assert_eq!(returned(direct_view, Block(0)), x);
+            assert!(!direct_view.ops.contains(&Op::Call.to_byte()));
+        } else {
+            assert_eq!(print(direct_view), print(input.view()));
+        }
         let out = must_ok(aegraph_optimize_with_laws(
             input.view(), AegraphOpts::new(true), bound(input.view(), &specs), alloc,
         ));
@@ -507,6 +518,87 @@ fn aegraph_folds_only_the_verified_side_and_constant() {
                     assert_eq!(super::dce::constant_of(&view, arg.0), Some(bits));
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn idempotence_follows_aliases_without_regrouping() {
+    let rows = [call_spec(AlgebraicLaws::IDEMPOTENT)];
+    for repeated in [true, false] {
+        let (mut b, [x, y, _, _]) = entry_with(defined_param(Ty::I64));
+        let last = if repeated { x } else { y };
+        let inner = binary_call(&mut b, Flags::PURE, [x, last]);
+        let root = binary_call(&mut b, Flags::PURE, [inner, last]);
+        b.ret(&[root]);
+        let input = must_ok(b.finish_checked());
+        let out = must_ok(reassociate_with_laws(input.view(), bound(input.view(), &rows), TestHeap));
+        let view = out.view();
+        must_ok(verify(view));
+        if repeated {
+            assert_eq!(returned(view, Block(0)), x);
+            assert!(!view.ops.contains(&Op::Call.to_byte()));
+        } else {
+            assert_eq!(print(view), print(input.view()));
+        }
+    }
+}
+
+#[test]
+fn idempotence_follows_a_predecessor_alias() {
+    let rows = [call_spec(AlgebraicLaws::IDEMPOTENT)];
+    for repeated in [true, false] {
+        let (mut b, [x, y, _, _]) = entry_with(defined_param(Ty::I64));
+        let t = binary_call(&mut b, Flags::PURE, [x, x]);
+        let exit = b.create_block(BlockKind::Normal);
+        b.jump((exit, &[]));
+        b.begin(exit);
+        let last = if repeated { x } else { y };
+        let r = binary_call(&mut b, Flags::PURE, [t, last]);
+        b.ret(&[r]);
+        let input = must_ok(b.finish_checked());
+        let out = must_ok(reassociate_with_laws(input.view(), bound(input.view(), &rows), TestHeap));
+        let view = out.view();
+        must_ok(verify(view));
+        let result = returned(view, exit);
+        if repeated {
+            assert_eq!(result, x);
+            assert!(!view.ops.contains(&Op::Call.to_byte()));
+        } else {
+            assert_eq!(call_args(view, result, Flags::PURE), [x, y]);
+            assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Call).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn reverse_layout_preserves_predecessor_aliases_and_tree_operands() {
+    for law in [AlgebraicLaws::IDEMPOTENT, AlgebraicLaws::COMMUTATIVE] {
+        let rows = [call_spec(law)];
+        let (mut b, [x, y, _, _]) = entry_with(defined_param(Ty::I64));
+        let consumer = b.create_block(BlockKind::Normal);
+        let producer = b.create_block(BlockKind::Normal);
+        b.jump((producer, &[]));
+        b.begin(consumer);
+        // The producer's first instruction follows the consumer's call and return.
+        let t = Value(must_ok(u32::try_from(b.view().len() + 2)));
+        let r = binary_call(&mut b, Flags::PURE, [t, x]);
+        b.ret(&[r]);
+        b.begin(producer);
+        let first = if law == AlgebraicLaws::IDEMPOTENT { x } else { y };
+        assert_eq!(binary_call(&mut b, Flags::PURE, [first, x]), t);
+        b.jump((consumer, &[]));
+        let input = must_ok(b.finish_checked());
+        let out = must_ok(reassociate_with_laws(input.view(), bound(input.view(), &rows), TestHeap));
+        let view = out.view();
+        must_ok(verify(view));
+        let result = returned(view, consumer);
+        if law == AlgebraicLaws::IDEMPOTENT {
+            assert_eq!(result, x);
+            assert!(!view.ops.contains(&Op::Call.to_byte()));
+        } else {
+            assert_eq!(call_args(view, result, Flags::PURE), [x, t]);
+            assert_eq!(call_args(view, t, Flags::PURE), [x, y]);
         }
     }
 }

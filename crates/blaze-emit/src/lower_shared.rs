@@ -703,11 +703,12 @@ impl X64VecConvPlan {
             return None;
         }
         let (a, b) = (src.lane(), dst.lane());
-        if ConversionPlan::plan_op(op, a, b).is_err() {
+        let conversion = ConversionOp::from_op(op)?;
+        if ConversionPlan::plan(conversion, a, b).is_err() {
             return None;
         }
         let lanes = src.lanes();
-        let kind = match ConversionOp::from_op(op)? {
+        let kind = match conversion {
             ConversionOp::SitoFp if lanes == 4 && a == Ty::I32 && b == Ty::F32 => Kind::DqToPs,
             ConversionOp::SitoFp if lanes == 2 && a == Ty::I32 && b == Ty::F64 => Kind::DqToPd,
             ConversionOp::FptoSi if lanes == 4 && a == Ty::F32 && b == Ty::I32

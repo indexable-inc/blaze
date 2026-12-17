@@ -21,6 +21,7 @@
 //! method after it, in that trait and in every trait below it (the order is the text's, by
 //! design: no table is renumbered by anything but its own traits' text).
 
+use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
 

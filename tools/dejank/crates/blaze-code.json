@@ -44,6 +44,23 @@
         "crates/blaze-code/src/eh.rs",
         "crates/blaze-code/src/datum.rs"
       ]
+    },
+    {
+      "lane": "H563c",
+      "severity": "P2",
+      "summary": "Check integer conversions and surface fixture errors in panic tests.",
+      "mechanism": "Use typed conversions and explicit imports. Report datum and unwind setup failures separately from the expected bounds panics.",
+      "files": [
+        "crates/blaze-code/src/a64.rs",
+        "crates/blaze-code/src/a64_tests.rs",
+        "crates/blaze-code/src/datum.rs",
+        "crates/blaze-code/src/datum_tests.rs",
+        "crates/blaze-code/src/eh.rs",
+        "crates/blaze-code/src/record.rs",
+        "crates/blaze-code/src/tls.rs",
+        "crates/blaze-code/src/trap.rs",
+        "crates/blaze-code/src/unwind.rs"
+      ]
     }
   ],
   "open": [

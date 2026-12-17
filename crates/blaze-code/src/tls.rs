@@ -15,6 +15,8 @@
 //! - A thread's TABLE: `len`, `rounds`, `desc`, `root_at`, then `len` pointers from
 //!   [`TABLE_SLOTS`], null until touched.
 
+use blaze_own::blaze_int::Cast;
+
 /// The descriptor's fields: byte offsets, and its size.
 pub const DESC_KEY: i32 = 0;
 pub const DESC_ROOT: i32 = 8;
@@ -103,7 +105,7 @@ pub fn var_row(size: u64, align: u64, init: u64, init_len: u64) -> [u8; ROW_BYTE
     let mut row = [0u8; ROW_BYTES];
     let fields = [(ROW_SIZE, size), (ROW_ALIGN, align), (ROW_INIT, init), (ROW_INIT_LEN, init_len)];
     for (at, value) in fields {
-        let at = usize::try_from(at).expect("TLS row field offset fits usize");
+        let at = Cast::<i32, usize>::narrow_or_stop(at);
         row[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
     row
@@ -114,12 +116,12 @@ pub fn var_row(size: u64, align: u64, init: u64, init_len: u64) -> [u8; ROW_BYTE
 pub fn descriptor(key: u64, root: u64, count: u64, cap: u64, vars: u64) -> [u8; DESC_BYTES] {
     assert!(count <= cap && cap <= CAP, "invalid TLS row count or capacity");
     assert!(root % 8 == 0 && vars % 8 == 0, "unaligned TLS root or rows");
-    let stride = u64::try_from(ROW_BYTES).expect("TLS row size fits u64");
+    let stride = Cast::<usize, u64>::widen(ROW_BYTES);
     assert!(vars.checked_add(cap * stride).is_some(), "TLS row array address overflow");
     let mut desc = [0u8; DESC_BYTES];
     let fields = [(DESC_KEY, key), (DESC_ROOT, root), (DESC_COUNT, count), (DESC_CAP, cap), (DESC_VARS, vars)];
     for (at, value) in fields {
-        let at = usize::try_from(at).expect("TLS descriptor field offset fits usize");
+        let at = Cast::<i32, usize>::narrow_or_stop(at);
         desc[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
     desc
@@ -127,7 +129,7 @@ pub fn descriptor(key: u64, root: u64, count: u64, cap: u64, vars: u64) -> [u8; 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CAP, ROOT_OWN, aarch64_hosted_root_offset_from_pt_tls, descriptor, var_row};
 
     #[test]
     fn tls_relocation_placeholders_and_small_alignments_are_valid() {

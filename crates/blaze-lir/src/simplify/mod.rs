@@ -78,6 +78,21 @@ impl CallAlgebraicSpec {
 
     pub const fn callee(self) -> ContentId { self.callee }
     pub const fn laws(self) -> AlgebraicLaws { self.laws }
+
+    /// Derive usable identity sides without changing the certified bits.
+    fn rewrite_laws(self) -> AlgebraicLaws {
+        let laws = self.laws;
+        if self.identity_const.is_none() {
+            return laws.without(AlgebraicLaws::IDENTITY);
+        }
+        if laws.contains(AlgebraicLaws::COMMUTATIVE)
+            && (laws.contains(AlgebraicLaws::LEFT_IDENTITY) || laws.contains(AlgebraicLaws::RIGHT_IDENTITY))
+        {
+            return laws | AlgebraicLaws::IDENTITY;
+        }
+        laws
+    }
+
     pub const fn identity_const(self) -> Option<u64> { self.identity_const }
     pub const fn proof_digest(self) -> [u8; 32] { self.proof_digest }
 }

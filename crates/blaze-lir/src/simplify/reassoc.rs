@@ -12,7 +12,7 @@ use super::{
     dce::{self, Item, NONE},
     op_latency_cycles, to_idx, to_u32,
 };
-use crate::{AlgebraicLaws, Block, Flags, Func, Op, Ty, View, verify};
+use crate::{AlgebraicLaws, Block, Flags, Func, Op, Ty, View, cfg::CfgAnalysis, verify};
 
 // Cap bitmask tracking to 64 carried parameters per block; beyond 64, extra
 // carried edges safely fall back to pure local critical-path reassociation.
@@ -51,9 +51,14 @@ fn pair(
 ) -> Option<([u32; 2], AlgebraicLaws, Option<u64>)> {
     if view.op(i) == Op::Call {
         let (spec, _, args) = laws.binary(view, i)?;
-        let proof = spec.laws();
+        let proof = spec.rewrite_laws();
+        // A binary fold needs no permission to regroup a larger tree.
         return (proof.contains(AlgebraicLaws::ASSOCIATIVE)
-            || proof.contains(AlgebraicLaws::COMMUTATIVE)).then_some((args, proof, spec.identity_const()));
+            || proof.contains(AlgebraicLaws::COMMUTATIVE)
+            || proof.contains(AlgebraicLaws::IDEMPOTENT)
+            || proof.contains(AlgebraicLaws::LEFT_IDENTITY)
+            || proof.contains(AlgebraicLaws::RIGHT_IDENTITY))
+            .then_some((args, proof, spec.identity_const()));
     }
     // NSW/NUW on Add and DISJOINT on Or would make a different intermediate
     // subject to the original promise. Min/max signedness is part of the opcode.
@@ -86,7 +91,7 @@ fn needs_call_plan([a, b]: [u32; 2], proof: AlgebraicLaws) -> bool {
     (a > b && proof.contains(AlgebraicLaws::COMMUTATIVE))
         || proof.contains(AlgebraicLaws::LEFT_IDENTITY)
         || proof.contains(AlgebraicLaws::RIGHT_IDENTITY)
-        || (proof.contains(AlgebraicLaws::ASSOCIATIVE) && proof.contains(AlgebraicLaws::IDEMPOTENT))
+        || (a == b && proof.contains(AlgebraicLaws::IDEMPOTENT))
 }
 
 // A left identity needs a successor, a right identity a retained predecessor.
@@ -95,13 +100,10 @@ fn needs_call_plan([a, b]: [u32; 2], proof: AlgebraicLaws) -> bool {
 fn normalize_call(
     view: &View<'_>, tree: &mut [u32], proof: AlgebraicLaws, identity: Option<u64>,
 ) -> Option<usize> {
-    let commutes = proof.contains(AlgebraicLaws::COMMUTATIVE);
-    let has_left = proof.contains(AlgebraicLaws::LEFT_IDENTITY)
-        || (commutes && proof.contains(AlgebraicLaws::RIGHT_IDENTITY));
-    let has_right = proof.contains(AlgebraicLaws::RIGHT_IDENTITY)
-        || (commutes && proof.contains(AlgebraicLaws::LEFT_IDENTITY));
+    let has_left = proof.contains(AlgebraicLaws::LEFT_IDENTITY);
+    let has_right = proof.contains(AlgebraicLaws::RIGHT_IDENTITY);
     let idem = proof.contains(AlgebraicLaws::IDEMPOTENT);
-    let ordered_band = idem && !commutes;
+    let ordered_band = idem && !proof.contains(AlgebraicLaws::COMMUTATIVE);
     let mut kept = 0;
     let mut previous = None;
     for index in 0..tree.len() {
@@ -170,8 +172,7 @@ fn order(leaves: &mut [u32], scratch: &mut Vec<u32>, depth: impl Fn(u32) -> u64)
     Some(())
 }
 
-// Unreachable blocks can refer to one another. Only add an alias if its
-// target chain terminates without visiting the root being replaced.
+// Only add an alias if its target chain terminates without visiting the root.
 fn can_alias(nodes: &mut [Node], root: usize, mut target: u32) -> Option<Option<u32>> {
     for _ in 0..nodes.len() {
         let j = to_idx(target);
@@ -190,29 +191,33 @@ fn can_alias(nodes: &mut [Node], root: usize, mut target: u32) -> Option<Option<
 }
 
 fn plan(
-    view: &View<'_>, laws: AlgebraicLawTable<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>,
+    view: &View<'_>, laws: AlgebraicLawTable<'_>, rpo: &[u32],
+    nodes: &mut [Node], leaves: &mut Vec<u32>, leaf_starts: &mut [usize],
 ) -> Option<()> using alloc: Alloc<'_> {
     let mut stack = scratch_vec(0, alloc);
     let mut inner = scratch_vec(0, alloc);
     let mut carried: crate::GuardedVec<'_, (u32, u32)> = scratch_vec(0, alloc);
     let mut dep_mask: crate::GuardedVec<'_, u64> = scratch_vec(0, alloc);
-    for b in 0..view.blocks() {
-        let range = view.block(Block(to_u32(b)));
+    // Visit dominators before their consumers. Unreachable blocks stay Keep.
+    for &b in rpo {
+        // Emission visits blocks in layout order, so each needs its own leaf offset.
+        *leaf_starts.get_mut(to_idx(b))? = leaves.len();
+        let range = view.block(Block(b));
         let mut has_tree = false;
         for i in range.clone() {
             if let Some((args, proof, _)) = pair(view, i, laws) {
-                // Dominance is relaxed in unreachable blocks. A local forward
-                // or self edge there can lead the tree walk back to its root.
-                if args.iter().any(|&v| (i..range.end).contains(&to_idx(v))) {
-                    continue;
-                }
                 let node = nodes.get_mut(i)?;
                 let Role::Keep(uses) = node.role else { return None };
                 node.role = Role::Root(uses);
                 has_tree |= needs_call_plan(args, proof);
                 for v in args {
                     let j = to_idx(v);
-                    if j >= range.start && j < i && nodes.get(j)?.role == Role::Root(1)
+                    let role = nodes.get(j)?.role;
+                    // A predecessor fold can expose equal or reordered call operands.
+                    if view.op(i) == Op::Call && matches!(role, Role::Alias(_)) {
+                        has_tree = true;
+                    }
+                    if j >= range.start && j < i && role == Role::Root(1)
                         && view.op(j) == view.op(i)
                         && (view.op(i) != Op::Call || (header(view, i)? == header(view, j)?
                             && proof.contains(AlgebraicLaws::ASSOCIATIVE)))
@@ -231,7 +236,7 @@ fn plan(
         // appears in `arg`'s tree, SSA dominance implies `edge.block` dominates `b`,
         // so the edge is a true loop-carried recurrence without a separate CFG DFS.
         carried.clear();
-        dce::each(view, view.terminator(Block(to_u32(b))), |item| {
+        dce::each(view, view.terminator(Block(b)), |item| {
             if let Item::Edge(dce::Edge { block, args: Some((pos, n)), .. }) = item {
                 let start = view.block(Block(block)).start;
                 for k in 0..n {
@@ -276,8 +281,10 @@ fn plan(
                 continue;
             };
             let (args, proof, identity) = pair(view, i, laws)?;
+            // A preceding fold can expose equal operands or change their order.
             if !needs_call_plan(args, proof) && !args.iter().any(|&v| {
-                nodes.get(to_idx(v)).is_some_and(|n| n.role == Role::Inner)
+                nodes.get(to_idx(v)).is_some_and(|n| n.role == Role::Inner
+                    || (view.op(i) == Op::Call && matches!(n.role, Role::Alias(_))))
             }) {
                 nodes.get_mut(i)?.depth = original;
                 continue;
@@ -311,7 +318,7 @@ fn plan(
                 if proof.contains(AlgebraicLaws::COMMUTATIVE) {
                     order(tree, &mut stack, u64::from)?;
                 }
-                if proof.contains(AlgebraicLaws::ASSOCIATIVE)
+                if proof.contains(AlgebraicLaws::IDEMPOTENT)
                     || proof.contains(AlgebraicLaws::LEFT_IDENTITY)
                     || proof.contains(AlgebraicLaws::RIGHT_IDENTITY)
                 {
@@ -506,8 +513,14 @@ pub(super) fn try_reassociate_with_laws<A: Allocator + Copy>(
         });
     }
     let mut leaves = scratch_vec(0, scratch);
+    let mut leaf_starts = scratch_filled(view.blocks(), 0usize, scratch);
     let invalid = || SimplifyError::Refused { inst: 0, what: "invalid reassociation tree" };
-    with alloc = scratch { plan(&view, laws, &mut nodes, &mut leaves) }.ok_or_else(invalid)?;
+    {
+        let cfg = CfgAnalysis::build(&view, alloc);
+        with alloc = scratch {
+            plan(&view, laws, &cfg.rpo, &mut nodes, &mut leaves, &mut leaf_starts)
+        }.ok_or_else(invalid)?;
+    }
     if leaves.is_empty() && !nodes.iter().any(|n| matches!(n.role, Role::Alias(_))) {
         return Ok(None);
     }
@@ -536,7 +549,7 @@ pub(super) fn try_reassociate_with_laws<A: Allocator + Copy>(
         *map.get_mut(i).ok_or_else(invalid)? = to_u32(next - 1);
     }
     // Compress each unresolved path into the final SSA map. Each alias can
-    // consume fuel only once, so even cycles in unreachable code fail closed.
+    // consume fuel only once, so cycles fail closed.
     if aliases != 0 {
         for (i, node) in nodes.iter().enumerate() {
             if !matches!(node.role, Role::Alias(_)) {
@@ -567,6 +580,7 @@ pub(super) fn try_reassociate_with_laws<A: Allocator + Copy>(
     let mut pos = 0usize;
     for (i, node) in nodes.iter().enumerate() {
         if view.block_starts.get(out.block_starts.len()) == Some(&to_u32(i)) {
+            pos = *leaf_starts.get(out.block_starts.len()).ok_or_else(invalid)?;
             out.block_starts.push(to_u32(out.ops.len()));
         }
         match node.role {

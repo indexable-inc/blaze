@@ -1156,7 +1156,7 @@ pub(super) fn x64_inst_vec_supported(
         use blaze_lir::ConversionOp;
         let src = ty_at(view.tys, to_idx(at_u32(view.data, inst)));
         if !src.is_vector() && !ty.is_vector() {
-            return ConversionPlan::plan_op(op, src, ty).is_ok();
+            return ConversionPlan::plan(conversion, src, ty).is_ok();
         }
         match conversion {
             ConversionOp::Fpext | ConversionOp::Fptrunc | ConversionOp::FptoUi

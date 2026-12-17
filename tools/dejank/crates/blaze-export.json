@@ -341,6 +341,17 @@
         "crates/blaze-export/src/sign_adapter.rs",
         "crates/blaze-export/src/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H563c",
+      "severity": "P2",
+      "summary": "Propagate failures through the x86-64 ELF export test.",
+      "mechanism": "Use verified LIR and fallible record and export APIs. Drop the explicit blaze-own std test feature.",
+      "files": [
+        "crates/blaze-export/Cargo.toml",
+        "crates/blaze-export/tests/x86_64_opt_elf.rs"
+      ]
     }
   ],
   "open": [],

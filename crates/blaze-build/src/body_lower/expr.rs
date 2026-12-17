@@ -2882,7 +2882,7 @@ using alloc: Alloc<'a> {
     }
 
     pub(super) fn int_shape(&self, ty: AirTy) -> Result<Option<(u32, bool)>, BuildError> {
-        use blaze_typeck::{IntTy, UintTy};
+        use blaze_typeck::IntTy;
         let ptr = u32::try_from(PTR_BYTES)
             .map_err(|_| malformed("an AIR pointer size past u32"))?
             .checked_mul(8).ok_or(malformed("an AIR pointer width past u32"))?;
@@ -3996,7 +3996,11 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
 
 #[cfg(test)]
 mod record_multi_spread_tests {
-    use super::*;
+    use super::{
+        AggregateKind, BinOp, BuildError, Callee, CapVec, Expr, ExprId, ItemKey, PNode, PTy,
+        StmtKind, StructBase, StructField, UintTy, Value, shift_upper_bound, signed_shift_count,
+        wrapping_shift_reduction,
+    };
     use blaze_own::{DropWith, LinearGuard};
     use blaze_typeck::fixture::{Bb, Fx};
     use blaze_typeck::{InferCtx, IntSuffix, IntTy, Needs, Outcome, PortableTys};

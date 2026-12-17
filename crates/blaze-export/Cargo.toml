@@ -54,7 +54,7 @@ blaze-export.workspace = true
 blaze-icf = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()` and `TestHeap`: the tests' root allocator (D102).
-blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-own = { workspace = true, features = ["testing"] }
 # The example's entry frame and each test's top frame: memory from the OS, handed down.
 blaze-mem.workspace = true
 # tests/native_run.rs: `toolchain::clang_pin` over `blaze_pins::CLANG_JSON`, the one home of the

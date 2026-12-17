@@ -35,6 +35,7 @@
 //! - A result (6.9): an integer, float or HFA comes back in the registers it would be passed in
 //!   as the first argument; a larger composite through `x8`.
 
+use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
 

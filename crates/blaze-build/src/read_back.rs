@@ -23,6 +23,7 @@
 
 #![blaze::host_glue]
 
+use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use blaze_emit::{Arch, Isa, Named, Names, Os, Outside, RecordEmitError, RoutinePlaces, emit_opt_record_measured};

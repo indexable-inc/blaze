@@ -25,7 +25,7 @@ blaze-own.workspace = true
 blaze-ids = { path = "../blaze-ids", default-features = false }
 
 [dev-dependencies]
-blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

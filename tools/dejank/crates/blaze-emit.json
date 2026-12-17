@@ -511,6 +511,19 @@
         "crates/blaze-emit/src/opt/x86_64.rs",
         "crates/blaze-emit/src/tpde_x64.rs"
       ]
+    },
+    {
+      "lane": "H563c",
+      "severity": "P1",
+      "summary": "Check conversion plans and x86-64 parallel move cycles.",
+      "mechanism": "Use ConversionPlan::plan in shared and x86-64 lowering, reject incomplete cycles and drop the explicit blaze-own std test feature.",
+      "files": [
+        "crates/blaze-emit/Cargo.toml",
+        "crates/blaze-emit/src/lower_shared.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs",
+        "crates/blaze-emit/src/opt/x86_64/asm.rs",
+        "crates/blaze-emit/src/tpde_x64.rs"
+      ]
     }
   ],
   "open": [],

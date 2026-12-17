@@ -43,7 +43,7 @@ blaze-launch-rt.workspace = true
 # the random functions (`random::flat` with `random::BASELINE`).
 blaze-lir = { workspace = true, features = ["eval", "random"] }
 # `Alloc::global()`, the handle the record tests hand `emit_record`.
-blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-own = { workspace = true, features = ["testing"] }
 blaze-ra = { workspace = true, features = ["test-support"] }
 # `check`: random LIR functions run as machine code and in the evaluator.
 blaze-sim.workspace = true

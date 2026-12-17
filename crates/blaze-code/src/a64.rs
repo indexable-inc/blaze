@@ -6,6 +6,8 @@
 //! Arm Architecture Reference Manual (ADRP, LDR (immediate, unsigned offset), ADD (immediate),
 //! BL, BLR, NOP).
 
+use blaze_own::blaze_int::Cast;
+
 use crate::image::ImageError;
 use crate::record::Symbol;
 
@@ -25,18 +27,19 @@ pub const BL: (u32, u32) = (0xFC00_0000, 0x9400_0000);
 /// `n` rounded up to a multiple of `to`, a power of two.
 pub fn up(n: u64, to: u64) -> u64 {
     assert!(to.is_power_of_two(), "alignment must be a power of two");
-    n.checked_add(to - 1).expect("aligned offset exceeds u64") & !(to - 1)
+    assert!(n <= u64::MAX - (to - 1), "aligned offset exceeds u64");
+    (n + (to - 1)) & !(to - 1)
 }
 
 /// The little-endian word at `at`; the caller checked `at + 4 <= code.len()`.
 pub fn read32(code: &[u8], at: u64) -> u32 {
-    let a = usize::try_from(at).expect("instruction offset fits usize");
+    let a = Cast::<u64, usize>::narrow_or_stop(at);
     u32::from_le_bytes([code[a], code[a + 1], code[a + 2], code[a + 3]])
 }
 
 /// Writes `value` little-endian at `at`; the caller checked `at + 4 <= code.len()`.
 pub fn write32(code: &mut [u8], at: u64, value: u32) {
-    let a = usize::try_from(at).expect("instruction offset fits usize");
+    let a = Cast::<u64, usize>::narrow_or_stop(at);
     code[a..a + 4].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -158,7 +161,10 @@ pub fn adrp(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ImageErr
 /// `ldr Xt, [Xn, #lo12(to)]`; `to` is 8-aligned (an import word).
 pub fn ldr_lo12(inst: u32, to: u64) -> u32 {
     assert!(inst & LDR64.0 == LDR64.1, "expected 64-bit ldr");
-    lo12(inst, to, 3).expect("64-bit import word must be 8-aligned")
+    match lo12(inst, to, 3) {
+        Some(load) => load,
+        None => panic!("64-bit import word must be 8-aligned, got {to:#x}"),
+    }
 }
 
 /// `add Xd, Xn, #lo12(to)`, from an `add` or from the `ldr` it replaces (same registers).

@@ -1,6 +1,7 @@
 //! Sealing queues a dense address. The producer keeps borrowing phase columns while
 //! the driver encodes one immutable shard per step. Only the final sync grants durability.
 
+use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use blaze_ids::ContentId;

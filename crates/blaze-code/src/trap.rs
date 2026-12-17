@@ -166,7 +166,10 @@ pub struct TrapAt {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ABORT, ASYNC_RESUMED, BAD_ROW, DIV_OVERFLOW, DIV_ZERO, KEY_CREATE_FAILED, NO_MEMORY,
+        NO_STATE, OUT_OF_FUEL, Reason, SET_FAILED, UNREACHABLE, brk, is_blr, is_ud2,
+    };
 
     /// `brk #imm`, `blr xN`, and `ud2` are told from other encodings; each named code reads back
     /// as itself and an unnamed one as `Other`.

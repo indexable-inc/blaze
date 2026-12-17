@@ -636,9 +636,9 @@ fn parallel_move(code: &mut impl blaze_code::ByteSink, moves: &[(XReg, XReg)]) -
             let mut cur = start;
             while next != start {
                 x64::xchg_rr(code, true, cur, next);
-                let Some(following) = src_of.get_mut(usize::from(next)).and_then(Option::take) else { break };
                 cur = next;
-                next = following;
+                next = src_of.get_mut(usize::from(cur)).and_then(Option::take)
+                    .ok_or("incomplete x86-64 parallel move cycle")?;
             }
         }
     }
